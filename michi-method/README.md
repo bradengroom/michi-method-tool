@@ -73,6 +73,14 @@ Example:
 [michi_method cols="3" rows="4" card_width="63" card_height="88" mark_color="black"]
 ```
 
+### Printing several images together
+
+Drop in or choose several files at once, or use **Add images** later. Click a
+thumbnail to edit that image: grid, zoom, position, rotation, mirror and merged
+pockets are kept per image, while card size, seam gaps and cut lines apply to
+all of them. Tiles print in thumbnail order in one continuous flow, so images
+share a page whenever they fit.
+
 ### Spanning pockets (uncut pieces)
 
 For art that crosses two or more pockets without cutting (fold the binder page

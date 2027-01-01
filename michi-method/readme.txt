@@ -4,7 +4,7 @@ Tags: pokemon, binder, print, image, cards
 Requires at least: 5.8
 Tested up to: 6.5
 Requires PHP: 7.2
-Stable tag: 1.2.0
+Stable tag: 1.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -20,6 +20,8 @@ a binder pocket and the full picture reassembles across the slots.
 Features:
 
 * Set the grid with simple columns x rows steppers on the grid edges.
+* Print several images together: each keeps its own grid, zoom, and position,
+  and their tiles share pages to save paper.
 * Card size in millimeters (defaults to a 63x88mm Pokemon card). Enter a
   slightly larger size to fill a sleeve or VaultX binder pocket more snugly.
 * Span pockets without cutting: merge any rectangular group of pockets into a
@@ -92,6 +94,10 @@ Nowhere. Everything is processed in the visitor's browser using the canvas
 API. No upload happens.
 
 == Changelog ==
+
+= 1.3.0 =
+* Print multiple images at once. Each image has its own grid, zoom, position,
+  rotation, and merged pockets; tiles are packed onto shared pages.
 
 = 1.2.0 =
 * Theme the UI with CSS variables so the look can be customized from

@@ -289,6 +289,91 @@
 	font-size: 12px;
 }
 
+/* ---- Image strip (one thumbnail per image in the print job) ---- */
+.mm-strip {
+	display: none;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin: 0 0 12px;
+	border-radius: var(--mm-radius-lg);
+}
+
+.michi-method.has-image .mm-strip {
+	display: flex;
+}
+
+.mm-strip.is-dragover {
+	outline: 2px dashed var(--mm-accent);
+	outline-offset: 4px;
+}
+
+.mm-thumb {
+	position: relative;
+}
+
+.mm-thumb-btn {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 64px;
+	height: 64px;
+	padding: 3px;
+	border: 2px solid var(--mm-border);
+	border-radius: var(--mm-radius);
+	background: var(--mm-surface);
+	cursor: pointer;
+}
+
+.mm-thumb-btn:hover,
+.mm-thumb.is-active .mm-thumb-btn {
+	border-color: var(--mm-accent);
+}
+
+.mm-thumb-canvas {
+	display: block;
+	max-width: 100%;
+	max-height: 100%;
+}
+
+.mm-thumb-remove {
+	position: absolute;
+	top: -7px;
+	right: -7px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: 1px solid var(--mm-border);
+	border-radius: 50%;
+	background: var(--mm-surface);
+	color: var(--mm-label);
+	font-size: 14px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.mm-thumb-remove:hover {
+	border-color: var(--mm-accent);
+	color: var(--mm-accent);
+}
+
+.mm-thumb-add {
+	height: 64px;
+	padding: 0 14px;
+	border: 2px dashed var(--mm-border);
+	border-radius: var(--mm-radius);
+	background: var(--mm-dropzone-bg);
+	color: var(--mm-label);
+	font-size: 13px;
+	cursor: pointer;
+}
+
+.mm-thumb-add:hover {
+	border-color: var(--mm-accent);
+}
+
 /* ---- Preview ---- */
 .mm-preview {
 	margin: 0 0 18px;

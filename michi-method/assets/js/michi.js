@@ -12,6 +12,11 @@
 	var MM_PER_INCH = 25.4;
 	var PRINT_DPI = 300; // Target resolution for the sliced tile canvases.
 	var PX_PER_MM = PRINT_DPI / MM_PER_INCH;
+	var THUMB_PX = 64; // Image strip thumbnail size (matches .mm-thumb-btn).
+
+	// Settings each image keeps for itself. Everything else in `state` (card
+	// size, seam gaps, cut lines) is shared by all images in the print job.
+	var IMAGE_KEYS = ['cols', 'rows', 'zoom', 'rotation', 'flipH', 'offsetX', 'offsetY', 'spans'];
 
 	// Common trading-card sizes in millimeters. Several games share the 63x88mm
 	function el(tag, attrs, children) {
@@ -63,7 +68,10 @@
 
 	function MichiApp(root) {
 		this.root = root;
-		this.image = null; // HTMLImageElement once loaded.
+		this.items = []; // every image in the print job, with its own settings
+		this.item = null; // the one being edited; its live values are in state/image
+		this.sourceImage = null; // HTMLImageElement once loaded.
+		this.image = null; // sourceImage with rotation/mirror applied.
 		this.state = {
 			cols: parseInt(root.getAttribute('data-default-cols'), 10) || 3,
 			rows: parseInt(root.getAttribute('data-default-rows'), 10) || 1,
@@ -156,18 +164,22 @@
 		this.tool = el('div', { class: 'mm-tool' });
 
 		// Dropzone / file input.
-		this.fileInput = el('input', { type: 'file', accept: 'image/*', class: 'mm-file-input' });
-		this.fileInput.addEventListener('change', function (e) {
-			if (e.target.files && e.target.files[0]) {
-				self.loadFile(e.target.files[0]);
-			}
+		this.fileInput = el('input', { type: 'file', accept: 'image/*', multiple: 'multiple', class: 'mm-file-input' });
+		this.fileInput.addEventListener('change', function () {
+			self.addFiles(self.fileInput.files);
+			self.fileInput.value = ''; // let the same file be added again
+		});
+		this.replaceInput = el('input', { type: 'file', accept: 'image/*', class: 'mm-file-input' });
+		this.replaceInput.addEventListener('change', function () {
+			self.replaceFile(self.replaceInput.files);
+			self.replaceInput.value = '';
 		});
 
 		this.dropzone = el('div', { class: 'mm-dropzone', tabindex: '0', role: 'button' }, [
 			el('div', { class: 'mm-dropzone-inner' }, [
-				el('strong', { text: 'Drop an image here' }),
-				el('span', { text: 'or click to choose a file' }),
-				el('small', { text: 'Your image stays on your device.' })
+				el('strong', { text: 'Drop one or more images here' }),
+				el('span', { text: 'or click to choose files' }),
+				el('small', { text: 'Your images stay on your device.' })
 			]),
 			this.fileInput
 		]);
@@ -180,23 +192,28 @@
 				self.fileInput.click();
 			}
 		});
-		['dragenter', 'dragover'].forEach(function (evt) {
-			self.dropzone.addEventListener(evt, function (e) {
-				e.preventDefault();
-				self.dropzone.classList.add('is-dragover');
+
+		// Strip of loaded images. It accepts drops too, since the dropzone is
+		// hidden once an image is loaded.
+		this.strip = el('div', { class: 'mm-strip', role: 'group', 'aria-label': 'Images to print' });
+		[this.dropzone, this.strip].forEach(function (target) {
+			['dragenter', 'dragover'].forEach(function (evt) {
+				target.addEventListener(evt, function (e) {
+					e.preventDefault();
+					target.classList.add('is-dragover');
+				});
 			});
-		});
-		['dragleave', 'drop'].forEach(function (evt) {
-			self.dropzone.addEventListener(evt, function (e) {
-				e.preventDefault();
-				self.dropzone.classList.remove('is-dragover');
+			['dragleave', 'drop'].forEach(function (evt) {
+				target.addEventListener(evt, function (e) {
+					e.preventDefault();
+					target.classList.remove('is-dragover');
+				});
 			});
-		});
-		this.dropzone.addEventListener('drop', function (e) {
-			var dt = e.dataTransfer;
-			if (dt && dt.files && dt.files[0]) {
-				self.loadFile(dt.files[0]);
-			}
+			target.addEventListener('drop', function (e) {
+				if (e.dataTransfer) {
+					self.addFiles(e.dataTransfer.files);
+				}
+			});
 		});
 
 		// The dropzone and the preview share one box (appended together below):
@@ -249,7 +266,7 @@
 			class: 'mm-change-btn mm-when-image',
 			text: 'Change image',
 			onClick: function () {
-				self.fileInput.click();
+				self.replaceInput.click();
 			}
 		});
 
@@ -274,6 +291,7 @@
 
 		this.previewWrap = el('div', { class: 'mm-preview' }, [
 			this.dropzone,
+			this.replaceInput,
 			this.changeButton,
 			this.rotateBar,
 			zoomBar,
@@ -281,8 +299,9 @@
 			this.previewHint
 		]);
 
-		// Controls first, then the combined upload/preview box below them.
+		// Controls first, then the image strip and the combined upload/preview box.
 		this.tool.appendChild(this.buildControls());
+		this.tool.appendChild(this.strip);
 		this.tool.appendChild(this.previewWrap);
 		this.attachDrag();
 
@@ -520,6 +539,7 @@
 		this.image = this.buildTransformedImage();
 		this.state.offsetX = 0;
 		this.state.offsetY = 0;
+		this.renderStrip();
 		this.renderPreview();
 	};
 
@@ -532,6 +552,7 @@
 		this.image = this.buildTransformedImage();
 		this.state.offsetX = 0;
 		this.state.offsetY = 0;
+		this.renderStrip();
 		this.renderPreview();
 	};
 
@@ -593,34 +614,206 @@
 		this.cardHInput.setAttribute('aria-label', 'Card height in ' + unitLabel);
 	};
 
-	MichiApp.prototype.loadFile = function (file) {
+	/**
+	 * Decode image files, then hand the results to `done` in the order given
+	 * (they may finish decoding out of order). Unusable files are reported once.
+	 */
+	MichiApp.prototype.readImages = function (files, done) {
+		files = Array.prototype.slice.call(files || []);
+		var results = [];
+		var failed = [];
+		var pending = files.length;
+
+		function finish(index, img) {
+			if (img) {
+				results[index] = { name: files[index].name || 'Image', img: img };
+			} else {
+				failed.push(files[index].name || 'Unnamed file');
+			}
+			pending--;
+			if (pending > 0) {
+				return;
+			}
+			results = results.filter(Boolean);
+			if (results.length) {
+				done(results);
+			}
+			if (failed.length) {
+				window.alert('Could not load as an image: ' + failed.join(', '));
+			}
+		}
+
+		files.forEach(function (file, index) {
+			if (!file.type || file.type.indexOf('image/') !== 0) {
+				finish(index, null);
+				return;
+			}
+			var reader = new FileReader();
+			reader.onload = function (e) {
+				var img = new Image();
+				img.onload = function () {
+					finish(index, img);
+				};
+				img.onerror = function () {
+					finish(index, null);
+				};
+				img.src = e.target.result;
+			};
+			reader.onerror = function () {
+				finish(index, null);
+			};
+			reader.readAsDataURL(file);
+		});
+	};
+
+	/** Add images to the print job and start editing the first new one. */
+	MichiApp.prototype.addFiles = function (files) {
 		var self = this;
-		if (!file.type || file.type.indexOf('image/') !== 0) {
-			window.alert('Please choose an image file.');
+		this.readImages(files, function (loaded) {
+			self.stashItem();
+			var firstNew = self.items.length;
+			loaded.forEach(function (entry) {
+				var item = {};
+				self.items.push(item);
+				self.useItem(item);
+				self.state.zoom = 1;
+				self.setSourceImage(entry);
+				self.stashItem();
+			});
+			self.selectItem(firstNew);
+		});
+	};
+
+	/** Swap the artwork of the image being edited ("Change image"). */
+	MichiApp.prototype.replaceFile = function (files) {
+		var self = this;
+		var item = this.item;
+		this.readImages(files, function (loaded) {
+			var index = self.items.indexOf(item);
+			if (index < 0) {
+				return; // removed while the file was loading
+			}
+			self.stashItem();
+			self.useItem(item);
+			self.setSourceImage(loaded[0]);
+			self.selectItem(index);
+		});
+	};
+
+	/** Point the current image at new artwork and reset its placement. */
+	MichiApp.prototype.setSourceImage = function (entry) {
+		this.item.name = entry.name;
+		this.sourceImage = entry.img;
+		this.image = entry.img;
+		this.state.rotation = 0;
+		this.state.flipH = false;
+		this.state.offsetX = 0;
+		this.state.offsetY = 0;
+		this.applyDefaultGrid();
+	};
+
+	/** Save the working image and its settings back to its item. */
+	MichiApp.prototype.stashItem = function () {
+		var item = this.item;
+		var s = this.state;
+		if (!item) {
 			return;
 		}
-		var reader = new FileReader();
-		reader.onload = function (e) {
-			var img = new Image();
-			img.onload = function () {
-				self.sourceImage = img;
-				self.state.rotation = 0;
-				self.state.flipH = false;
-				self.image = img;
-				self.state.offsetX = 0;
-				self.state.offsetY = 0;
-				self.applyDefaultGrid();
-				self.printButton.removeAttribute('disabled');
-				self.root.classList.add('has-image');
-				self.refreshControlValues();
-				self.renderPreview();
-			};
-			img.onerror = function () {
-				window.alert('Could not load that image. Please try a different file.');
-			};
-			img.src = e.target.result;
-		};
-		reader.readAsDataURL(file);
+		item.sourceImage = this.sourceImage;
+		item.image = this.image;
+		IMAGE_KEYS.forEach(function (key) {
+			item[key] = s[key];
+		});
+	};
+
+	/** Load an item into the working image/state. Stash the old one first. */
+	MichiApp.prototype.useItem = function (item) {
+		var s = this.state;
+		this.item = item;
+		this.sourceImage = (item && item.sourceImage) || null;
+		this.image = (item && item.image) || null;
+		IMAGE_KEYS.forEach(function (key) {
+			if (item && key in item) {
+				s[key] = item[key];
+			}
+		});
+	};
+
+	/** Switch the editor to the image at `index`. */
+	MichiApp.prototype.selectItem = function (index) {
+		this.stashItem();
+		this.useItem(this.items[index]);
+		this.state.selectMode = false;
+		this.state.selection = null;
+		this.refreshItems();
+	};
+
+	/** Remove an image; removing the last one returns to the empty state. */
+	MichiApp.prototype.removeItem = function (index) {
+		var removed = this.items.splice(index, 1)[0];
+		if (removed === this.item) {
+			this.useItem(this.items[Math.min(index, this.items.length - 1)] || null);
+			this.state.selectMode = false;
+			this.state.selection = null;
+		}
+		this.refreshItems();
+	};
+
+	/** Sync everything that depends on which images are loaded. */
+	MichiApp.prototype.refreshItems = function () {
+		var count = this.items.length;
+		this.root.classList.toggle('has-image', count > 0);
+		this.printButton.disabled = count === 0;
+		this.printButton.textContent = count > 1 ? 'Print Tiles (' + count + ' images)' : 'Print Tiles';
+		this.refreshControlValues();
+		this.renderStrip();
+		this.renderPreview();
+	};
+
+	/** Thumbnails of every image in the print job, plus an "add" button. */
+	MichiApp.prototype.renderStrip = function () {
+		var self = this;
+		this.strip.innerHTML = '';
+		this.items.forEach(function (item, index) {
+			var active = item === self.item;
+			// The edited image's live copy may be newer than its stashed one.
+			var image = active ? self.image : item.image;
+			var fit = Math.min(1, (THUMB_PX * 2) / Math.max(image.width, image.height));
+			var thumb = el('canvas', { class: 'mm-thumb-canvas' });
+			thumb.width = Math.max(1, Math.round(image.width * fit));
+			thumb.height = Math.max(1, Math.round(image.height * fit));
+			thumb.getContext('2d').drawImage(image, 0, 0, thumb.width, thumb.height);
+
+			self.strip.appendChild(
+				el('div', { class: 'mm-thumb' + (active ? ' is-active' : '') }, [
+					el('button', {
+						type: 'button',
+						class: 'mm-thumb-btn',
+						title: item.name,
+						'aria-label': 'Edit image ' + (index + 1) + ': ' + item.name,
+						'aria-pressed': active ? 'true' : 'false',
+						onClick: function () { self.selectItem(index); }
+					}, [thumb]),
+					el('button', {
+						type: 'button',
+						class: 'mm-thumb-remove',
+						text: '\u00D7',
+						title: 'Remove image',
+						'aria-label': 'Remove image ' + (index + 1) + ': ' + item.name,
+						onClick: function () { self.removeItem(index); }
+					})
+				])
+			);
+		});
+		this.strip.appendChild(
+			el('button', {
+				type: 'button',
+				class: 'mm-thumb-add',
+				text: '+ Add images',
+				title: 'Print more images on the same pages',
+				onClick: function () { self.fileInput.click(); }
+			})
+		);
 	};
 
 	/**
@@ -1304,38 +1497,47 @@
 		return canvas;
 	};
 
+	/** Add the current image's tiles to the print output. */
+	MichiApp.prototype.appendPrintTiles = function () {
+		// One printed tile per piece. Spanning pieces print as a single uncut
+		// strip; the seam-gap region inside them is printed but hides behind the
+		// pocket divider, keeping the art continuous across the windows.
+		this.pieces().forEach(function (piece) {
+			// Cut line is baked into the canvas raster (see renderPieceCanvas)
+			// so it survives physical printer drivers that drop CSS hairlines.
+			var canvas = this.renderPieceCanvas(piece, true);
+			canvas.className = 'mm-tile-canvas';
+			canvas.style.width = piece.wMm + 'mm';
+			canvas.style.height = piece.hMm + 'mm';
+			canvas.style.left = '0mm';
+			canvas.style.top = '0mm';
+
+			this.printRoot.appendChild(
+				el('div', {
+					class: 'mm-tile',
+					style: 'width:' + piece.wMm + 'mm;height:' + piece.hMm + 'mm;'
+				}, [canvas])
+			);
+		}, this);
+	};
+
 	MichiApp.prototype.print = function () {
 		if (!this.image) {
 			return;
 		}
 		this.printRoot.innerHTML = '';
 
-		// One printed tile per piece. Spanning pieces print as a single uncut
-		// strip; the seam-gap region inside them is printed but hides behind the
-		// pocket divider, keeping the art continuous across the windows.
-		var list = this.pieces();
-		for (var i = 0; i < list.length; i++) {
-			var piece = list[i];
-			var tileOuterW = piece.wMm;
-			var tileOuterH = piece.hMm;
-
-			// Cut line is baked into the canvas raster (see renderPieceCanvas)
-			// so it survives physical printer drivers that drop CSS hairlines.
-			var canvas = this.renderPieceCanvas(piece, true);
-			var img = canvas; // canvas prints fine directly
-			img.className = 'mm-tile-canvas';
-			img.style.width = piece.wMm + 'mm';
-			img.style.height = piece.hMm + 'mm';
-			img.style.left = '0mm';
-			img.style.top = '0mm';
-
-			var tile = el('div', {
-				class: 'mm-tile',
-				style: 'width:' + tileOuterW + 'mm;height:' + tileOuterH + 'mm;'
-			}, [img]);
-
-			this.printRoot.appendChild(tile);
-		}
+		// Tiles from every image go into one continuous flow, so a new image
+		// starts right after the previous one and shares its page if it fits.
+		var self = this;
+		var editing = this.item;
+		this.stashItem();
+		this.items.forEach(function (item) {
+			self.useItem(item);
+			self.clampOffset(); // shared card size may have changed since it was edited
+			self.appendPrintTiles();
+		});
+		this.useItem(editing);
 
 		var cleanup = function () {
 			window.removeEventListener('afterprint', cleanup);
