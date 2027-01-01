@@ -14,7 +14,6 @@
 	--mm-surface: #2d2d2d;       /* inputs, buttons, steppers */
 	--mm-surface-alt: #262626;   /* loaded preview panel */
 	--mm-dropzone-bg: #262626;   /* empty dropzone */
-	--mm-paper: #ffffff;         /* artwork backdrop (preview canvas / print) */
 	--mm-border: #3a3a3a;
 	--mm-accent: #1e73be;        /* highlights, primary buttons (his GP accent) */
 	--mm-accent-hover: #0093d7;  /* hover/focus (his link blue) */
@@ -511,15 +510,13 @@
 
 .michi-method.has-image .mm-grid-stage {
 	/* Reserve room for the edge steppers. */
-	margin: 0 52px 48px 0;
+	margin: 12px 52px 48px 0;
 }
 
 .mm-preview-canvas {
 	display: none;
 	max-width: 100%;
-	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
-	background: var(--mm-paper);
-	cursor: grab;
+	height: auto;
 	touch-action: none;
 }
 
@@ -595,16 +592,9 @@
 	color: var(--mm-label);
 }
 
-.mm-preview-canvas.is-dragging {
-	cursor: grabbing;
-}
-
-.mm-preview-canvas.is-selecting {
-	cursor: crosshair;
-}
-
 .mm-preview-hint {
 	display: none;
+	text-align: center;
 	color: var(--mm-muted);
 	font-size: 12px;
 }
@@ -722,6 +712,18 @@
 @media (max-width: 540px) {
 	.mm-controls {
 		grid-template-columns: 1fr;
+	}
+
+	/* No room beside the zoom slider: stack the toolbar instead. */
+	.michi-method .mm-rotate-bar,
+	.michi-method .mm-change-btn {
+		position: static;
+	}
+
+	.mm-zoom-bar {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
 	}
 }
 

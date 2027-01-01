@@ -20,8 +20,8 @@ a binder pocket and the full picture reassembles across the slots.
 Features:
 
 * Set the grid with simple columns x rows steppers on the grid edges.
-* Lay out several images side by side on one grid: choose which pockets each
-  one fills, and position and zoom them independently.
+* Lay out several images on one page: drag to move, resize from the corners,
+  crop from the sides, and snap to pocket edges.
 * Work on multiple pages, each with its own grid, and print them all at once.
 * Card size in millimeters (defaults to a 63x88mm Pokemon card). Enter a
   slightly larger size to fill a sleeve or VaultX binder pocket more snugly.
@@ -79,8 +79,7 @@ Example that flips the tool to a light card:
 `  --mm-max-width: 760px;`
 `}`
 
-The artwork backdrop (`--mm-paper`, white) is intentionally separate so the
-preview and printed output stay correct no matter what colors you choose.
+Printed pockets are always white behind the artwork, whatever colors you choose.
 
 == Frequently Asked Questions ==
 
@@ -97,9 +96,9 @@ API. No upload happens.
 == Changelog ==
 
 = 1.3.0 =
-* Place multiple images on one grid. Choose which pockets each image fills,
-  then zoom, rotate, and position it independently. Empty pockets are skipped
-  when printing.
+* Lay out multiple images on one page. Move, resize, crop, rotate, and stack
+  them freely, with snapping to pocket edges. Empty pockets are skipped when
+  printing.
 * Add multiple pages, each with its own grid, and print them in one job.
 
 = 1.2.0 =

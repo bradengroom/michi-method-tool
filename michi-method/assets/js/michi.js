@@ -16,7 +16,13 @@
 	var EMPTY_COLOR = '#d1d5db'; // Pockets with no image, in previews.
 
 	var MAX_GRID = 20;
-	var AUTO_GRID = 3; // Widest block an image gets by default (one binder page).
+	var PAGE_GRID = 3; // A standard binder page is 3x3 pockets.
+	var MIN_ZOOM = 0.02;
+	var MAX_ZOOM = 4;
+	var MIN_SIDE_MM = 5; // Smallest an image can be cropped or resized to.
+	var PASTEBOARD_PX = 24; // Space around the page so edge handles can be grabbed.
+	var SNAP_PX = 7;
+	var ACCENT = '#2f8fe0';
 
 	// Common trading-card sizes in millimeters. Several games share the 63x88mm
 	function el(tag, attrs, children) {
@@ -49,38 +55,22 @@
 		return Math.round(value * f) / f;
 	}
 
-	/**
-	 * Where the image sits on the grid, in millimeters. At zoom 1 the image is
-	 * shown at its true size: one source pixel maps to one print pixel at
-	 * PRINT_DPI, which is the largest size that never upscales. Zoom only goes
-	 * below 1, so the print is always at least PRINT_DPI (no pixelation).
-	 */
-	function placementMm(artWmm, artHmm, imgW, imgH, zoom, offsetXmm, offsetYmm) {
-		var dW = (imgW / PX_PER_MM) * zoom;
-		var dH = (imgH / PX_PER_MM) * zoom;
-		return {
-			dW: dW,
-			dH: dH,
-			dx: (artWmm - dW) / 2 + (offsetXmm || 0),
-			dy: (artHmm - dH) / 2 + (offsetYmm || 0)
-		};
-	}
-
 	function clampZoom(zoom) {
-		return Math.max(0.1, Math.min(4, zoom));
+		return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
 	}
 
 	function MichiApp(root) {
 		this.root = root;
 		// Each page has its own grid, merged pockets and images:
 		// {cols, rows, spans, items, item (the selected one)}.
-		// An item is {name, source, image, area, zoom, rotation, flipH, offsetX,
-		// offsetY, z}. `image` is `source` with rotation/mirror applied, `area` is
-		// the block of pockets it fills ({c0,r0,c1,r1} inclusive), and offsets pan
-		// it within that block, in mm. Higher z is drawn on top.
+		// Items are in stacking order, last on top. An item is
+		// {name, source, image, cx, cy, zoom, rotation, flipH, crop}:
+		// `image` is `source` with rotation/mirror applied, (cx, cy) is where the
+		// center of the whole uncropped image sits on the page in mm, zoom 1 is
+		// true size (one image pixel per print pixel at PRINT_DPI), and `crop` is
+		// the fraction {l,t,r,b} hidden on each side.
 		this.pages = [this.newPage()];
 		this.page = this.pages[0]; // the page being edited
-		this.topZ = 0;
 		this.state = {
 			cardWidthMm: parseFloat(root.getAttribute('data-card-width-mm')) || 63,
 			cardHeightMm: parseFloat(root.getAttribute('data-card-height-mm')) || 88,
@@ -98,7 +88,7 @@
 			})(root.getAttribute('data-mark-color')),
 			showMarks: root.getAttribute('data-mark-color') !== 'none',
 			units: 'mm',
-			selectMode: null, // 'merge' or 'place': dragging selects pockets instead of panning
+			selectMode: false, // when true, dragging selects pockets instead of moving images
 			selection: null // committed selection rect {c0,r0,c1,r1} or null
 		};
 		// cols, rows and spans belong to the current page; read and write them
@@ -239,12 +229,15 @@
 		// the dropzone is the empty state, the grid takes over once an image loads.
 
 		// Zoom control, kept next to the preview so it sits right by the image.
-		this.zoomInput = el('input', { type: 'range', min: '10', max: '400', step: '1', class: 'mm-range' });
+		this.zoomInput = el('input', { type: 'range', min: String(MIN_ZOOM * 100), max: '400', step: '1', class: 'mm-range' });
 		this.zoomValue = el('span', { class: 'mm-range-value' });
 		this.zoomInput.addEventListener('input', function () {
 			var pct = parseInt(self.zoomInput.value, 10) || 100;
 			if (self.item) {
+				// Scale around the middle of what is visible, not the full image.
+				var before = self.frameRect(self.item);
 				self.item.zoom = clampZoom(pct / 100);
+				self.centerFrame(self.item, before.x + before.w / 2, before.y + before.h / 2);
 			}
 			self.updateZoomLabel();
 			self.renderPreview();
@@ -261,8 +254,8 @@
 		// right next to the grid. They stay in sync with the top number inputs.
 		this.colStepValue = el('span', { class: 'mm-step-value' });
 		this.rowStepValue = el('span', { class: 'mm-step-value' });
-		this.colMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', onClick: function () { self.nudgeGrid(-1, 0); } });
-		this.rowMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', onClick: function () { self.nudgeGrid(0, -1); } });
+		this.colMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', title: 'Remove column', onClick: function () { self.nudgeGrid(-1, 0); } });
+		this.rowMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', title: 'Remove row', onClick: function () { self.nudgeGrid(0, -1); } });
 		this.colStepper = el('div', { class: 'mm-stepper mm-stepper--cols' }, [
 			el('span', { class: 'mm-step-label', text: 'Cols' }),
 			el('button', { type: 'button', class: 'mm-step-btn', text: '+', title: 'Add column', onClick: function () { self.nudgeGrid(1, 0); } }),
@@ -281,21 +274,21 @@
 			this.rowStepper
 		]);
 
-		this.previewHint = el('div', { class: 'mm-preview-hint', text: 'Drag the image to reposition it within the grid.' });
+		this.previewHint = el('div', { class: 'mm-preview-hint' });
 
-		// Choose which block of pockets the selected image fills.
-		this.placeButton = el('button', {
-			type: 'button',
-			class: 'mm-span-btn',
-			onClick: function () {
-				self.setSelectMode(self.state.selectMode === 'place' ? null : 'place');
-			}
-		});
-
+		function imageButton(text, title, onClick) {
+			return el('button', { type: 'button', class: 'mm-span-btn', text: text, title: title, onClick: onClick });
+		}
 		this.imageBar = el('div', { class: 'mm-image-bar' }, [
-			el('button', { type: 'button', class: 'mm-span-btn', text: '+ Add images', onClick: function () { self.fileInput.click(); } }),
-			this.placeButton,
-			el('button', { type: 'button', class: 'mm-span-btn', text: 'Remove image', onClick: function () { self.removeItem(self.item); } })
+			imageButton('+ Add images', 'Add more images to this page', function () { self.fileInput.click(); }),
+			imageButton('Fill page', 'Cover the whole page with this image', function () {
+				self.coverRect(self.item, self.pageRect());
+				self.refreshControlValues();
+				self.renderPreview();
+			}),
+			imageButton('Bring to front', 'Show this image above the others', function () { self.restack(true); }),
+			imageButton('Send to back', 'Show this image behind the others', function () { self.restack(false); }),
+			imageButton('Remove image', 'Remove this image from the page', function () { self.removeItem(self.item); })
 		]);
 
 		// "Change image" lives in the corner of the preview box (only with an image).
@@ -474,7 +467,7 @@
 			class: 'mm-span-btn',
 			text: 'Select pockets',
 			onClick: function () {
-				self.setSelectMode(self.state.selectMode === 'merge' ? null : 'merge');
+				self.setSelectMode(!self.state.selectMode);
 			}
 		});
 		this.mergeButton = el('button', {
@@ -565,147 +558,141 @@
 		return el('label', { class: 'mm-field' }, children);
 	};
 
-	/**
-	 * A sensible block of pockets for an image, from its true (100%) print size:
-	 * how many cards it naturally covers at PRINT_DPI, capped at 3x3.
-	 */
-	MichiApp.prototype.naturalSize = function (image) {
-		var cols = Math.round(image.width / PX_PER_MM / this.cellWmm());
-		var rows = Math.round(image.height / PX_PER_MM / this.cellHmm());
+	/** The whole page (every pocket plus the seams between them), in mm. */
+	MichiApp.prototype.pageRect = function () {
+		var art = this.artSizeMm();
+		return { x: 0, y: 0, w: art.w, h: art.h };
+	};
+
+	/** Where the whole image would sit on the page, ignoring its crop. */
+	MichiApp.prototype.imageRect = function (item) {
+		var w = (item.image.width / PX_PER_MM) * item.zoom;
+		var h = (item.image.height / PX_PER_MM) * item.zoom;
+		return { x: item.cx - w / 2, y: item.cy - h / 2, w: w, h: h };
+	};
+
+	/** The visible (cropped) part of an image on the page, in mm. */
+	MichiApp.prototype.frameRect = function (item) {
+		var r = this.imageRect(item);
+		var c = item.crop;
 		return {
-			cols: Math.max(1, Math.min(AUTO_GRID, cols || 1)),
-			rows: Math.max(1, Math.min(AUTO_GRID, rows || 1))
+			x: r.x + c.l * r.w,
+			y: r.y + c.t * r.h,
+			w: r.w * (1 - c.l - c.r),
+			h: r.h * (1 - c.t - c.b)
 		};
 	};
 
-	/** Size the grid to a lone image and let it fill every pocket. */
+	/** Move an image so the middle of its visible part is at (x, y). */
+	MichiApp.prototype.centerFrame = function (item, x, y) {
+		var f = this.frameRect(item);
+		item.cx += x - (f.x + f.w / 2);
+		item.cy += y - (f.y + f.h / 2);
+	};
+
+	/** Scale and crop an image to exactly fill a rectangle. */
+	MichiApp.prototype.coverRect = function (item, rect) {
+		var w = item.image.width / PX_PER_MM;
+		var h = item.image.height / PX_PER_MM;
+		item.zoom = clampZoom(Math.max(rect.w / w, rect.h / h));
+		var cropX = Math.max(0, (1 - rect.w / (w * item.zoom)) / 2);
+		var cropY = Math.max(0, (1 - rect.h / (h * item.zoom)) / 2);
+		item.crop = { l: cropX, r: cropX, t: cropY, b: cropY };
+		item.cx = rect.x + rect.w / 2;
+		item.cy = rect.y + rect.h / 2;
+	};
+
+	/**
+	 * Size the grid to a lone image at true size: as many pockets as it
+	 * naturally covers, up to one binder page.
+	 */
 	MichiApp.prototype.fitGridTo = function (item) {
-		var size = this.naturalSize(item.image);
-		this.state.cols = size.cols;
-		this.state.rows = size.rows;
+		var cols = Math.round(item.image.width / PX_PER_MM / this.cellWmm());
+		var rows = Math.round(item.image.height / PX_PER_MM / this.cellHmm());
+		this.state.cols = Math.max(1, Math.min(PAGE_GRID, cols || 1));
+		this.state.rows = Math.max(1, Math.min(PAGE_GRID, rows || 1));
 		this.clearSpans();
-		item.area = this.fullArea();
-	};
-
-	MichiApp.prototype.fullArea = function () {
-		return { c0: 0, r0: 0, c1: this.state.cols - 1, r1: this.state.rows - 1 };
-	};
-
-	/** True when `item` is the only image and it fills the whole grid. */
-	MichiApp.prototype.ownsGrid = function (item) {
-		var a = item.area;
-		return (
-			this.items.length === 1 && this.items[0] === item &&
-			a.c0 === 0 && a.r0 === 0 && a.c1 === this.state.cols - 1 && a.r1 === this.state.rows - 1
-		);
+		var page = this.pageRect();
+		item.cx = page.w / 2;
+		item.cy = page.h / 2;
 	};
 
 	/**
-	 * Find pockets for a new image: a free block of its natural size, else new
-	 * columns (up to a binder page wide), else new rows, else any free pocket.
-	 * Returns null when the grid is full.
+	 * Starting size and position for an image joining others: in the biggest
+	 * open block of pockets, up to maxCols x maxRows, at true size or smaller.
+	 * On a full page it goes on top, in the middle.
 	 */
-	MichiApp.prototype.findArea = function (image) {
+	MichiApp.prototype.placeNew = function (item, maxCols, maxRows) {
 		var s = this.state;
-		var self = this;
-		var size = this.naturalSize(image);
+		var w = item.image.width / PX_PER_MM;
+		var h = item.image.height / PX_PER_MM;
+		var best = null;
 
-		function block(c, r, cols, rows) {
-			return { c0: c, r0: r, c1: c + cols - 1, r1: r + rows - 1 };
-		}
-		function firstFree(cols, rows) {
-			for (var r = 0; r + rows <= s.rows; r++) {
-				for (var c = 0; c + cols <= s.cols; c++) {
-					var area = block(c, r, cols, rows);
-					if (!self.hasImage(area)) {
-						return area;
-					}
+		for (var rows = 1; rows <= Math.min(maxRows, s.rows); rows++) {
+			for (var cols = 1; cols <= Math.min(maxCols, s.cols); cols++) {
+				var open = this.openBlock(cols, rows);
+				if (!open) {
+					continue;
+				}
+				var zoom = Math.min(1, open.wMm / w, open.hMm / h);
+				if (!best || zoom > best.zoom + 0.001) {
+					best = { zoom: zoom, x: open.xMm, y: open.yMm };
 				}
 			}
-			return null;
 		}
-
-		var area = firstFree(size.cols, size.rows);
-		if (!area && s.cols + size.cols <= AUTO_GRID) {
-			area = block(s.cols, 0, size.cols, size.rows);
-		} else if (!area && s.rows + size.rows <= MAX_GRID) {
-			area = block(0, s.rows, size.cols, size.rows);
+		if (best) {
+			item.zoom = clampZoom(best.zoom);
+			item.cx = best.x + (w * item.zoom) / 2;
+			item.cy = best.y + (h * item.zoom) / 2;
+			return;
 		}
-		area = area || firstFree(1, 1);
-		if (area) {
-			s.cols = Math.max(s.cols, area.c1 + 1);
-			s.rows = Math.max(s.rows, area.r1 + 1);
-		}
-		return area;
+		var page = this.pageRect();
+		item.zoom = clampZoom(Math.min(1, (page.w * 0.5) / w, (page.h * 0.5) / h));
+		item.cx = page.w / 2;
+		item.cy = page.h / 2;
 	};
 
-	/** Whether any image covers part of a pocket rectangle. */
-	MichiApp.prototype.hasImage = function (rect) {
+	/** The first cols x rows block of pockets with no image in it, or null. */
+	MichiApp.prototype.openBlock = function (cols, rows) {
+		for (var r = 0; r + rows <= this.state.rows; r++) {
+			for (var c = 0; c + cols <= this.state.cols; c++) {
+				var block = this.pieceRectMm({ c0: c, r0: r, c1: c + cols - 1, r1: r + rows - 1 });
+				if (!this.hasImage(block)) {
+					return block;
+				}
+			}
+		}
+		return null;
+	};
+
+	/** Whether any image shows in a piece (see pieceRectMm). */
+	MichiApp.prototype.hasImage = function (piece) {
+		var slack = 0.1; // mm; ignore rounding where an image ends at a pocket edge
 		return this.items.some(function (item) {
-			return rectsIntersect(item.area, rect);
-		});
-	};
-
-	/** Images from bottom to top. */
-	MichiApp.prototype.paintOrder = function () {
-		return this.items.slice().sort(function (a, b) {
-			return a.z - b.z;
-		});
-	};
-
-	/** The image showing in a pocket, or null if the pocket is empty. */
-	MichiApp.prototype.itemAt = function (col, row) {
-		var cell = { c0: col, r0: row, c1: col, r1: row };
-		return this.paintOrder().filter(function (item) {
-			return rectsIntersect(item.area, cell);
-		}).pop() || null;
-	};
-
-	/** Whether any pocket shows this image (it may be covered by others). */
-	MichiApp.prototype.isVisible = function (item) {
-		for (var r = item.area.r0; r <= item.area.r1; r++) {
-			for (var c = item.area.c0; c <= item.area.c1; c++) {
-				if (this.itemAt(c, r) === item) {
-					return true;
-				}
-			}
-		}
-		return false;
-	};
-
-	/**
-	 * Move an image to a block of pockets, scaled to cover it. An image that
-	 * ends up completely covered trades places with it, or failing that moves
-	 * to the next free pockets, so nothing becomes impossible to select.
-	 */
-	MichiApp.prototype.placeItem = function (item, area) {
-		var vacated = item.area;
-		item.area = area;
-		item.z = ++this.topZ;
-		this.fillArea(item);
-		this.items.forEach(function (other) {
-			if (this.isVisible(other)) {
-				return;
-			}
-			var covered = other.area;
-			other.area = vacated;
-			if (!this.isVisible(other)) {
-				other.area = covered;
-				other.area = this.findArea(other.image) || covered;
-			}
-			this.fillArea(other);
+			var f = this.frameRect(item);
+			return (
+				f.x < piece.xMm + piece.wMm - slack && f.x + f.w > piece.xMm + slack &&
+				f.y < piece.yMm + piece.hMm - slack && f.y + f.h > piece.yMm + slack
+			);
 		}, this);
 	};
 
-	/** Zoom and center an image so it just covers its block of pockets. */
-	MichiApp.prototype.fillArea = function (item) {
-		var rect = this.pieceRectMm(item.area);
-		item.zoom = clampZoom(Math.max(
-			(rect.wMm * PX_PER_MM) / item.image.width,
-			(rect.hMm * PX_PER_MM) / item.image.height
-		));
-		item.offsetX = 0;
-		item.offsetY = 0;
+	/** The topmost image at a point on the page (mm), or null. */
+	MichiApp.prototype.itemAt = function (x, y) {
+		for (var i = this.items.length - 1; i >= 0; i--) {
+			var f = this.frameRect(this.items[i]);
+			if (x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.y + f.h) {
+				return this.items[i];
+			}
+		}
+		return null;
+	};
+
+	/** Move the selected image to the top or bottom of the stack. */
+	MichiApp.prototype.restack = function (toFront) {
+		this.items.splice(this.items.indexOf(this.item), 1);
+		this.items[toFront ? 'push' : 'unshift'](this.item);
+		this.renderPreview();
 	};
 
 	/**
@@ -717,12 +704,9 @@
 		if (!this.item) {
 			return;
 		}
+		var c = this.item.crop;
 		this.item.rotation = (this.item.rotation + dir * 90 + 360) % 360;
-		this.item.image = this.buildTransformedImage(this.item);
-		this.item.offsetX = 0;
-		this.item.offsetY = 0;
-		this.renderStrip();
-		this.renderPreview();
+		this.reorient(dir > 0 ? { l: c.b, t: c.l, r: c.t, b: c.r } : { l: c.t, t: c.r, r: c.b, b: c.l });
 	};
 
 	/** Mirror the image left-to-right. */
@@ -730,11 +714,21 @@
 		if (!this.item) {
 			return;
 		}
+		var c = this.item.crop;
+		// The mirror is applied before rotation, so reverse the turn to mirror
+		// what is on screen rather than the unrotated original.
 		this.item.flipH = !this.item.flipH;
-		this.item.image = this.buildTransformedImage(this.item);
-		this.item.offsetX = 0;
-		this.item.offsetY = 0;
-		this.renderStrip();
+		this.item.rotation = (360 - this.item.rotation) % 360;
+		this.reorient({ l: c.r, t: c.t, r: c.l, b: c.b });
+	};
+
+	/** Rebuild the selected image after a turn, keeping it where it was. */
+	MichiApp.prototype.reorient = function (crop) {
+		var item = this.item;
+		var f = this.frameRect(item);
+		item.image = this.buildTransformedImage(item);
+		item.crop = crop;
+		this.centerFrame(item, f.x + f.w / 2, f.y + f.h / 2);
 		this.renderPreview();
 	};
 
@@ -766,33 +760,21 @@
 		return canvas;
 	};
 
-	/** Whether the last column/row can go without losing an image entirely. */
-	MichiApp.prototype.canShrink = function (dCols, dRows) {
-		var cols = this.state.cols - dCols;
-		var rows = this.state.rows - dRows;
-		return cols >= 1 && rows >= 1 && this.items.every(function (item) {
-			return item.area.c0 < cols && item.area.r0 < rows;
-		});
-	};
-
 	/** Add or remove columns/rows from the grid (clamped to 1..MAX_GRID). */
 	MichiApp.prototype.nudgeGrid = function (dCols, dRows) {
 		var s = this.state;
-		if ((dCols < 0 || dRows < 0) && !this.canShrink(-dCols, -dRows)) {
-			return;
-		}
-		// A lone image that fills the grid keeps filling it. Otherwise images
-		// stay put: new pockets start empty, and removed ones are cropped off.
-		var follow = this.item && this.ownsGrid(this.item);
+		var before = this.pageRect();
 		s.cols = Math.max(1, Math.min(MAX_GRID, s.cols + dCols));
 		s.rows = Math.max(1, Math.min(MAX_GRID, s.rows + dRows));
-		if (follow) {
-			this.item.area = this.fullArea();
-		} else {
-			this.items.forEach(function (item) {
-				item.area.c1 = Math.min(item.area.c1, s.cols - 1);
-				item.area.r1 = Math.min(item.area.r1, s.rows - 1);
-			});
+		// Images stay put, except that a lone centered image stays centered.
+		if (this.items.length === 1) {
+			var after = this.pageRect();
+			if (Math.abs(this.item.cx - before.w / 2) < 0.01) {
+				this.item.cx = after.w / 2;
+			}
+			if (Math.abs(this.item.cy - before.h / 2) < 0.01) {
+				this.item.cy = after.h / 2;
+			}
 		}
 		this.clearSpans(); // pocket indices change with the grid
 		this.refreshControlValues();
@@ -802,12 +784,8 @@
 	MichiApp.prototype.refreshControlValues = function () {
 		this.colStepValue.textContent = this.state.cols;
 		this.rowStepValue.textContent = this.state.rows;
-		this.colMinus.disabled = !this.canShrink(1, 0);
-		this.rowMinus.disabled = !this.canShrink(0, 1);
-		this.colMinus.title = this.colMinus.disabled && this.state.cols > 1
-			? 'Move or remove the image in the last column first' : 'Remove column';
-		this.rowMinus.title = this.rowMinus.disabled && this.state.rows > 1
-			? 'Move or remove the image in the last row first' : 'Remove row';
+		this.colMinus.disabled = this.state.cols <= 1;
+		this.rowMinus.disabled = this.state.rows <= 1;
 		this.zoomInput.value = Math.round((this.item ? this.item.zoom : 1) * 100);
 		this.updateZoomLabel();
 		this.markShowToggle.checked = this.state.showMarks;
@@ -884,27 +862,27 @@
 				return; // page removed while the files were loading
 			}
 			self.page = page;
-			var firstNew = null;
-			var noRoom = [];
+			var lone = !self.items.length && loaded.length === 1;
+			if (!lone) {
+				// Laying out several images: give them a full binder page to work on.
+				self.state.cols = Math.max(PAGE_GRID, self.state.cols);
+				self.state.rows = Math.max(PAGE_GRID, self.state.rows);
+			}
+			// Leave room for everything being added together.
+			var maxCols = loaded.length > 4 ? 1 : loaded.length > 1 ? 2 : self.state.cols;
+			var maxRows = loaded.length > 2 ? 1 : loaded.length > 1 ? 2 : self.state.rows;
 			loaded.forEach(function (entry) {
-				var item = { zoom: 1, z: ++self.topZ };
+				var item = {};
 				self.setArtwork(item, entry);
-				if (!self.items.length) {
+				if (lone) {
 					self.fitGridTo(item);
 				} else {
-					item.area = self.findArea(item.image);
-				}
-				if (!item.area) {
-					noRoom.push(entry.name);
-					return;
+					self.placeNew(item, maxCols, maxRows);
 				}
 				self.items.push(item);
-				firstNew = firstNew || item;
+				self.item = item;
 			});
-			self.selectItem(firstNew || self.item);
-			if (noRoom.length) {
-				window.alert('No room left on this page for: ' + noRoom.join(', '));
-			}
+			self.selectItem(self.item);
 		});
 	};
 
@@ -918,31 +896,34 @@
 				return; // removed while the file was loading
 			}
 			self.page = page;
-			self.setArtwork(item, loaded[0]);
-			if (self.ownsGrid(item)) {
+			if (self.items.length === 1) {
+				self.setArtwork(item, loaded[0]);
 				self.fitGridTo(item);
 			} else {
-				self.fillArea(item);
+				// Keep the layout: the new artwork fills the old one's space.
+				var frame = self.frameRect(item);
+				self.setArtwork(item, loaded[0]);
+				self.coverRect(item, frame);
 			}
 			self.selectItem(item);
 		});
 	};
 
-	/** Point an item at new artwork and reset its orientation and position. */
+	/** Point an item at new artwork, at true size with no crop or rotation. */
 	MichiApp.prototype.setArtwork = function (item, entry) {
 		item.name = entry.name;
 		item.source = entry.img;
 		item.image = entry.img;
 		item.rotation = 0;
 		item.flipH = false;
-		item.offsetX = 0;
-		item.offsetY = 0;
+		item.zoom = 1;
+		item.crop = { l: 0, t: 0, r: 0, b: 0 };
 	};
 
-	/** Make `item` the one the zoom, rotate and placement controls act on. */
+	/** Make `item` the one the zoom, rotate and stacking controls act on. */
 	MichiApp.prototype.selectItem = function (item) {
 		this.item = item;
-		this.state.selectMode = null;
+		this.state.selectMode = false;
 		this.state.selection = null;
 		this.refreshItems();
 	};
@@ -1142,12 +1123,10 @@
 		return !(a.c1 < b.c0 || a.c0 > b.c1 || a.r1 < b.r0 || a.r0 > b.r1);
 	}
 
-	/** Set the pocket-selection mode: 'merge', 'place', or null for panning. */
-	MichiApp.prototype.setSelectMode = function (mode) {
-		this.state.selectMode = mode;
+	/** Toggle pocket selection (for merging) vs moving images. */
+	MichiApp.prototype.setSelectMode = function (on) {
+		this.state.selectMode = on;
 		this.state.selection = null;
-		// renderPreview shows the assembled grid while selecting (needed to pick
-		// pockets) and the per-card view otherwise.
 		this.renderPreview();
 	};
 
@@ -1155,7 +1134,7 @@
 	MichiApp.prototype.setSpanEnabled = function (on) {
 		this.state.spanEnabled = !!on;
 		if (!this.state.spanEnabled) {
-			this.state.selectMode = null;
+			this.state.selectMode = false;
 			this.state.selection = null;
 		}
 		this.syncSpanControls();
@@ -1213,7 +1192,7 @@
 		if (!this.selectToggle) {
 			return;
 		}
-		var on = this.state.selectMode === 'merge';
+		var on = this.state.selectMode;
 		this.selectToggle.classList.toggle('is-active', on);
 		this.selectToggle.textContent = on ? 'Done selecting' : 'Select pockets';
 		var hasSel = !!this.state.selection;
@@ -1236,109 +1215,242 @@
 		this.spanHint.textContent = hint;
 	};
 
-	/**
-	 * Clamp an image's pan offset so it keeps covering its block of pockets
-	 * (when larger) or stays within it (when smaller).
-	 */
-	MichiApp.prototype.clampOffset = function (item) {
-		var rect = this.pieceRectMm(item.area);
-		var place = placementMm(rect.wMm, rect.hMm, item.image.width, item.image.height, item.zoom, 0, 0);
-		var maxX = Math.abs(place.dW - rect.wMm) / 2;
-		var maxY = Math.abs(place.dH - rect.hMm) / 2;
-		item.offsetX = Math.max(-maxX, Math.min(maxX, item.offsetX));
-		item.offsetY = Math.max(-maxY, Math.min(maxY, item.offsetY));
+	/** Keep at least a grabbable sliver of every image on the page. */
+	MichiApp.prototype.clampItem = function (item) {
+		var page = this.pageRect();
+		var f = this.frameRect(item);
+		var keepX = Math.min(10, f.w);
+		var keepY = Math.min(10, f.h);
+		item.cx += Math.max(keepX - f.w, Math.min(page.w - keepX, f.x)) - f.x;
+		item.cy += Math.max(keepY - f.h, Math.min(page.h - keepY, f.y)) - f.y;
 	};
 
 	/**
-	 * Draw every image, each cropped to its block of pockets. `scale` is pixels
-	 * per mm; (originX, originY) is the grid position, in mm, of the canvas's
-	 * top-left corner.
+	 * Draw every image, bottom to top. `scale` is pixels per mm; (originX,
+	 * originY) is the page position, in mm, of the canvas's top-left corner.
 	 */
 	MichiApp.prototype.drawImages = function (ctx, scale, originX, originY) {
-		this.paintOrder().forEach(function (item) {
-			var rect = this.pieceRectMm(item.area);
-			var pm = placementMm(
-				rect.wMm, rect.hMm, item.image.width, item.image.height, item.zoom, item.offsetX, item.offsetY
-			);
-			var x = (rect.xMm - originX) * scale;
-			var y = (rect.yMm - originY) * scale;
+		this.items.forEach(function (item) {
+			var r = this.imageRect(item);
+			var f = this.frameRect(item);
 			ctx.save();
 			ctx.beginPath();
-			ctx.rect(x, y, rect.wMm * scale, rect.hMm * scale);
+			ctx.rect((f.x - originX) * scale, (f.y - originY) * scale, f.w * scale, f.h * scale);
 			ctx.clip();
-			ctx.drawImage(item.image, x + pm.dx * scale, y + pm.dy * scale, pm.dW * scale, pm.dH * scale);
+			ctx.drawImage(item.image, (r.x - originX) * scale, (r.y - originY) * scale, r.w * scale, r.h * scale);
 			ctx.restore();
 		}, this);
 	};
 
-	/** Outline the selected image's pockets, when there is more than one image. */
-	MichiApp.prototype.drawActiveOutline = function (ctx, scale) {
-		if (this.items.length < 2) {
+	/**
+	 * Resize/crop handles for the selected image, as {id, x, y} in mm. The id
+	 * names the sides it moves ('tl', 'r', ...). Handles for parts hanging off
+	 * the page are pulled back in so they can still be reached.
+	 */
+	MichiApp.prototype.handles = function () {
+		var L = this._previewLayout;
+		if (!this.item || !L) {
+			return [];
+		}
+		var f = this.frameRect(this.item);
+		var page = this.pageRect();
+		var pad = (PASTEBOARD_PX - 8) / L.scale;
+		var x0 = Math.max(f.x, -pad);
+		var y0 = Math.max(f.y, -pad);
+		var x1 = Math.min(f.x + f.w, page.w + pad);
+		var y1 = Math.min(f.y + f.h, page.h + pad);
+		var xm = (x0 + x1) / 2;
+		var ym = (y0 + y1) / 2;
+		var list = [
+			{ id: 'tl', x: x0, y: y0 }, { id: 'tr', x: x1, y: y0 },
+			{ id: 'bl', x: x0, y: y1 }, { id: 'br', x: x1, y: y1 }
+		];
+		// Side handles only where they do not crowd the corners.
+		if ((x1 - x0) * L.scale > 50) {
+			list.push({ id: 't', x: xm, y: y0 }, { id: 'b', x: xm, y: y1 });
+		}
+		if ((y1 - y0) * L.scale > 50) {
+			list.push({ id: 'l', x: x0, y: ym }, { id: 'r', x: x1, y: ym });
+		}
+		return list;
+	};
+
+	/** Positions (mm) that image edges snap to: pocket edges and other images. */
+	MichiApp.prototype.snapLines = function () {
+		var xs = [];
+		var ys = [];
+		for (var c = 0; c < this.state.cols; c++) {
+			xs.push(this.pocketX(c), this.pocketX(c) + this.cellWmm());
+		}
+		for (var r = 0; r < this.state.rows; r++) {
+			ys.push(this.pocketY(r), this.pocketY(r) + this.cellHmm());
+		}
+		this.items.forEach(function (item) {
+			if (item !== this.item) {
+				var f = this.frameRect(item);
+				xs.push(f.x, f.x + f.w);
+				ys.push(f.y, f.y + f.h);
+			}
+		}, this);
+		return { x: xs, y: ys };
+	};
+
+	/** Offset from whichever of `values` is nearest a line, or null if none is close. */
+	function snapDelta(values, lines, tolerance) {
+		var best = null;
+		values.forEach(function (value) {
+			lines.forEach(function (line) {
+				var d = line - value;
+				if (Math.abs(d) <= tolerance && (best === null || Math.abs(d) < Math.abs(best))) {
+					best = d;
+				}
+			});
+		});
+		return best;
+	}
+
+	/** Apply a drag to the selected image. `drag` is the state at pointerdown. */
+	MichiApp.prototype.applyDrag = function (drag, point, snapping) {
+		var item = this.item;
+		var f = drag.frame;
+		var tolerance = snapping ? SNAP_PX / this._previewLayout.scale : -1;
+		var lines = this.snapLines();
+		var page = this.pageRect();
+		var id = drag.handle;
+
+		if (!id) {
+			var dx = point.x - drag.start.x;
+			var dy = point.y - drag.start.y;
+			dx += snapDelta([f.x + dx, f.x + f.w + dx], lines.x, tolerance) ||
+				snapDelta([f.x + f.w / 2 + dx], [page.w / 2], tolerance) || 0;
+			dy += snapDelta([f.y + dy, f.y + f.h + dy], lines.y, tolerance) ||
+				snapDelta([f.y + f.h / 2 + dy], [page.h / 2], tolerance) || 0;
+			item.cx = drag.cx + dx;
+			item.cy = drag.cy + dy;
 			return;
 		}
-		var rect = this.pieceRectMm(this.item.area);
-		ctx.save();
-		ctx.setLineDash([]);
-		ctx.lineWidth = 3;
-		ctx.strokeStyle = '#2f8fe0';
-		ctx.strokeRect(rect.xMm * scale + 1.5, rect.yMm * scale + 1.5, rect.wMm * scale - 3, rect.hMm * scale - 3);
-		ctx.restore();
-	};
 
-	/**
-	 * Make the preview canvas draggable to pan the image within the grid.
-	 */
-	/** Map a pointer event to a pocket {col,row} using the assembled layout. */
-	MichiApp.prototype.cellFromEvent = function (e) {
-		var L = this._previewLayout;
-		if (!L || !L.canvas) {
-			return null;
+		if (id.length === 1) {
+			// Side: crop. The image itself stays still; its edge follows the pointer.
+			var horizontal = id === 'l' || id === 'r';
+			var img = this.imageRect(item);
+			var at = horizontal ? point.x : point.y;
+			at += snapDelta([at], horizontal ? lines.x : lines.y, tolerance) || 0;
+			var size = horizontal ? img.w : img.h;
+			var t = (at - (horizontal ? img.x : img.y)) / size;
+			var opposite = { l: 'r', r: 'l', t: 'b', b: 't' }[id];
+			var most = Math.max(0, 1 - item.crop[opposite] - MIN_SIDE_MM / size);
+			item.crop[id] = Math.max(0, Math.min(most, id === 'l' || id === 't' ? t : 1 - t));
+			return;
 		}
-		var rect = L.canvas.getBoundingClientRect();
-		var pitchX = L.cellW + L.vGapPx;
-		var pitchY = L.cellH + L.hGapPx;
-		var col = Math.floor((e.clientX - rect.left - L.ox) / pitchX);
-		var row = Math.floor((e.clientY - rect.top - L.oy) / pitchY);
-		col = Math.max(0, Math.min(L.cols - 1, col));
-		row = Math.max(0, Math.min(L.rows - 1, row));
-		return { col: col, row: row };
+
+		// Corner: resize, holding the opposite corner still.
+		var left = id.indexOf('l') >= 0;
+		var top = id.indexOf('t') >= 0;
+		var ax = left ? f.x + f.w : f.x;
+		var ay = top ? f.y + f.h : f.y;
+		var gx = drag.start.x - ax;
+		var gy = drag.start.y - ay;
+		var ratio = ((point.x - ax) * gx + (point.y - ay) * gy) / (gx * gx + gy * gy || 1);
+		var w = left ? -f.w : f.w;
+		var h = top ? -f.h : f.h;
+		var sx = snapDelta([ax + w * ratio], lines.x, tolerance);
+		var sy = snapDelta([ay + h * ratio], lines.y, tolerance);
+		if (sx !== null && (sy === null || Math.abs(sx) <= Math.abs(sy))) {
+			ratio += sx / w;
+		} else if (sy !== null) {
+			ratio += sy / h;
+		}
+		ratio = Math.max(ratio, MIN_SIDE_MM / Math.min(f.w, f.h));
+		item.zoom = clampZoom(drag.zoom * ratio);
+		ratio = item.zoom / drag.zoom;
+		item.cx = ax + (drag.cx - ax) * ratio;
+		item.cy = ay + (drag.cy - ay) * ratio;
 	};
 
+	/** A pointer event's position on the page, in mm. */
+	MichiApp.prototype.pointFromEvent = function (e) {
+		var L = this._previewLayout;
+		var rect = this.previewCanvas.getBoundingClientRect();
+		var shrink = L.viewW / (rect.width || L.viewW); // CSS may have narrowed the canvas
+		return {
+			x: ((e.clientX - rect.left) * shrink - L.ox) / L.scale,
+			y: ((e.clientY - rect.top) * shrink - L.oy) / L.scale
+		};
+	};
+
+	/** The pocket {col,row} nearest a pointer event. */
+	MichiApp.prototype.cellFromEvent = function (e) {
+		var p = this.pointFromEvent(e);
+		var col = Math.floor(p.x / (this.cellWmm() + this.vGap()));
+		var row = Math.floor(p.y / (this.cellHmm() + this.hGap()));
+		return {
+			col: Math.max(0, Math.min(this.state.cols - 1, col)),
+			row: Math.max(0, Math.min(this.state.rows - 1, row))
+		};
+	};
+
+	/** The selected image's handle under a pointer event, or null. */
+	MichiApp.prototype.handleFromEvent = function (e) {
+		var p = this.pointFromEvent(e);
+		var reach = (e.pointerType === 'touch' ? 20 : 10) / this._previewLayout.scale;
+		var best = null;
+		this.handles().forEach(function (h) {
+			var d = Math.max(Math.abs(h.x - p.x), Math.abs(h.y - p.y));
+			if (d <= reach && (!best || d < best.d)) {
+				best = { id: h.id, d: d };
+			}
+		});
+		return best && best.id;
+	};
+
+	/** Wire up the preview: select, move, resize and crop images, or pick pockets. */
 	MichiApp.prototype.attachDrag = function () {
 		var self = this;
-		var mode = null; // 'pan' or 'select'
-		var lastX = 0;
-		var lastY = 0;
-		var startCell = null;
 		var canvas = this.previewCanvas;
+		var drag = null; // state at pointerdown while moving/resizing/cropping
+		var startCell = null; // first pocket while selecting pockets
+		var cursors = {
+			tl: 'nwse-resize', br: 'nwse-resize', tr: 'nesw-resize', bl: 'nesw-resize',
+			l: 'ew-resize', r: 'ew-resize', t: 'ns-resize', b: 'ns-resize'
+		};
+
+		function updateCursor(e) {
+			var handle = self.handleFromEvent(e);
+			var p = self.pointFromEvent(e);
+			canvas.style.cursor = handle ? cursors[handle] : self.itemAt(p.x, p.y) ? 'move' : 'default';
+		}
 
 		canvas.addEventListener('pointerdown', function (e) {
-			if (!self.item) {
+			if (!self.item || e.button > 0) {
 				return;
 			}
 			if (self.state.selectMode) {
-				var cell = self.cellFromEvent(e);
-				if (!cell) {
-					return;
-				}
-				mode = 'select';
-				startCell = cell;
-				self.state.selection = { c0: cell.col, r0: cell.row, c1: cell.col, r1: cell.row };
+				startCell = self.cellFromEvent(e);
+				self.state.selection = { c0: startCell.col, r0: startCell.row, c1: startCell.col, r1: startCell.row };
 				self.renderPreview();
 			} else {
-				// Grab whichever image is under the pointer, selecting it first.
-				var hit = self.cellFromEvent(e);
-				var target = hit && self.itemAt(hit.col, hit.row);
-				if (!target) {
-					return;
+				var point = self.pointFromEvent(e);
+				var handle = self.handleFromEvent(e);
+				if (!handle) {
+					var hit = self.itemAt(point.x, point.y);
+					if (!hit) {
+						return;
+					}
+					if (hit !== self.item) {
+						self.item = hit;
+						self.refreshControlValues();
+						self.renderPreview();
+					}
 				}
-				if (target !== self.item) {
-					self.selectItem(target);
-				}
-				mode = 'pan';
-				lastX = e.clientX;
-				lastY = e.clientY;
-				canvas.classList.add('is-dragging');
+				drag = {
+					handle: handle,
+					start: point,
+					frame: self.frameRect(self.item),
+					cx: self.item.cx,
+					cy: self.item.cy,
+					zoom: self.item.zoom
+				};
 			}
 			if (canvas.setPointerCapture) {
 				canvas.setPointerCapture(e.pointerId);
@@ -1347,14 +1459,11 @@
 		});
 
 		canvas.addEventListener('pointermove', function (e) {
-			if (!mode || !self.item) {
+			if (!self.item) {
 				return;
 			}
-			if (mode === 'select') {
+			if (startCell) {
 				var cell = self.cellFromEvent(e);
-				if (!cell || !startCell) {
-					return;
-				}
 				self.state.selection = {
 					c0: Math.min(startCell.col, cell.col),
 					r0: Math.min(startCell.row, cell.row),
@@ -1362,31 +1471,20 @@
 					r1: Math.max(startCell.row, cell.row)
 				};
 				self.renderPreview();
-			} else {
-				var ppm = self._previewPxPerMm || 1;
-				self.item.offsetX += (e.clientX - lastX) / ppm;
-				self.item.offsetY += (e.clientY - lastY) / ppm;
-				lastX = e.clientX;
-				lastY = e.clientY;
+			} else if (drag) {
+				self.applyDrag(drag, self.pointFromEvent(e), !e.altKey);
+				self.refreshControlValues();
 				self.renderPreview();
+			} else if (self.state.selectMode) {
+				canvas.style.cursor = 'crosshair';
+			} else {
+				updateCursor(e);
 			}
 		});
 
-		function endDrag(e) {
-			if (mode) {
-				if (self.state.selectMode === 'place') {
-					// Releasing the drag is the whole gesture; no confirm step.
-					if (e.type === 'pointerup' && self.state.selection) {
-						self.placeItem(self.item, self.state.selection);
-					}
-					self.setSelectMode(null);
-					self.refreshControlValues();
-				}
-				mode = null;
-				startCell = null;
-				canvas.classList.remove('is-dragging');
-				self.renderPreview();
-			}
+		function endDrag() {
+			drag = null;
+			startCell = null;
 		}
 		canvas.addEventListener('pointerup', endDrag);
 		canvas.addEventListener('pointercancel', endDrag);
@@ -1408,8 +1506,9 @@
 
 		var z = this.item.zoom;
 		var dpi = Math.round(PRINT_DPI / z);
-		var wmm = (this.item.image.width / PX_PER_MM) * z;
-		var hmm = (this.item.image.height / PX_PER_MM) * z;
+		var frame = this.frameRect(this.item);
+		var wmm = frame.w;
+		var hmm = frame.h;
 		var sizeStr =
 			this.state.units === 'in'
 				? round(wmm / MM_PER_INCH, 2) + ' x ' + round(hmm / MM_PER_INCH, 2) + ' in'
@@ -1449,83 +1548,52 @@
 		}
 		canvas.style.display = 'block';
 
-		this.items.forEach(this.clampOffset, this);
+		this.items.forEach(this.clampItem, this);
 		this.drawPageThumb(this.activeThumb);
 
-		// Per-card is the only preview, except while selecting pockets to span,
-		// which needs the assembled grid to pick from.
-		if (this.state.selectMode) {
-			this.renderAssembledPreview(canvas);
-		} else {
-			this.renderExplodedPreview(canvas);
-		}
-
-		canvas.classList.toggle('is-selecting', !!this.state.selectMode);
-		if (this.previewHint) {
-			var hint = 'Drag the image to reposition it within the grid.';
-			if (this.state.selectMode === 'merge') {
-				hint = 'Drag across pockets to select them, then Merge or Split.';
-			} else if (this.state.selectMode === 'place') {
-				hint = 'Drag across the pockets "' + this.item.name + '" should fill.';
-			} else if (this.items.length > 1) {
-				hint = 'Click an image to select it, or drag it to reposition it within its pockets.';
-			}
-			this.previewHint.textContent = hint;
-		}
-		this.placeButton.textContent = this.state.selectMode === 'place' ? 'Cancel' : 'Choose pockets for this image';
-		this.placeButton.classList.toggle('is-active', this.state.selectMode === 'place');
+		this.drawPreview(canvas);
+		this.previewHint.textContent = this.state.selectMode
+			? 'Drag across pockets to select them, then Merge or Split.'
+			: 'Drag an image to move it. Pull a corner to resize, or a side to crop. ' +
+				'Edges snap to the pockets (hold Alt to turn that off).';
 		this.updateSpanControls();
 		this.updateQuality();
 	};
 
-	MichiApp.prototype.renderAssembledPreview = function (canvas) {
+	/**
+	 * Draw the page: every pocket with its art and cut lines, hidden seams
+	 * shaded, and the selected image's handles on top.
+	 */
+	MichiApp.prototype.drawPreview = function (canvas) {
 		var s = this.state;
 		var art = this.artSizeMm();
-		var outerAspect = art.w / art.h;
 
-		var maxW = Math.min(this.previewWrap.clientWidth || 480, 560);
-		if (maxW < 200) {
-			maxW = 480;
-		}
-		var viewW = maxW;
-		var viewH = viewW / outerAspect;
-		var maxH = 520;
-		if (viewH > maxH) {
-			viewH = maxH;
-			viewW = viewH * outerAspect;
-		}
+		// Leave room for the column stepper beside the page.
+		var maxW = Math.max(200, Math.min((this.previewWrap.clientWidth || 560) - 76, 560)) - 2 * PASTEBOARD_PX;
+		var maxH = 560;
+		var scale = Math.min(maxW / art.w, maxH / art.h); // preview px per mm
+		var pageW = art.w * scale;
+		var pageH = art.h * scale;
+		var ox = PASTEBOARD_PX; // page origin within the canvas
+		var oy = PASTEBOARD_PX;
+		var viewW = pageW + 2 * ox;
+		var viewH = pageH + 2 * oy;
 
 		var dpr = window.devicePixelRatio || 1;
 		canvas.width = Math.round(viewW * dpr);
 		canvas.height = Math.round(viewH * dpr);
 		canvas.style.width = viewW + 'px';
-		canvas.style.height = viewH + 'px';
 
 		var ctx = canvas.getContext('2d');
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		ctx.clearRect(0, 0, viewW, viewH);
 
-		var scale = viewW / art.w; // preview px per mm
-		this._previewPxPerMm = scale;
 		var cellW = this.cellWmm() * scale;
 		var cellH = this.cellHmm() * scale;
 		var vGapPx = this.vGap() * scale;
 		var hGapPx = this.hGap() * scale;
-		var ox = 0; // trim-area origin within the canvas
-		var oy = 0;
 
-		// Remember the layout so pointer events can map to pocket indices.
-		this._previewLayout = {
-			canvas: canvas,
-			ox: ox,
-			oy: oy,
-			cellW: cellW,
-			cellH: cellH,
-			vGapPx: vGapPx,
-			hGapPx: hGapPx,
-			cols: s.cols,
-			rows: s.rows
-		};
+		// Remember the layout so pointer events can map back to the page.
+		this._previewLayout = { scale: scale, ox: ox, oy: oy, viewW: viewW };
 
 		var self = this;
 		function pocketLeft(col) {
@@ -1544,10 +1612,30 @@
 			};
 		}
 
-		// Background + images.
+		var list = this.pieces();
+
+		// Art hanging off the page is faint, since it will not print.
+		ctx.save();
+		ctx.globalAlpha = 0.25;
+		this.drawImages(ctx, scale, -ox / scale, -oy / scale);
+		ctx.restore();
+
+		// Pockets: white paper where there is art, gray where nothing prints.
+		ctx.fillStyle = EMPTY_COLOR;
+		ctx.fillRect(ox, oy, pageW, pageH);
 		ctx.fillStyle = '#ffffff';
-		ctx.fillRect(0, 0, viewW, viewH);
-		this.drawImages(ctx, scale, 0, 0);
+		list.forEach(function (p) {
+			if (self.hasImage(p)) {
+				var r = pieceRectPx(p);
+				ctx.fillRect(r.x, r.y, r.w, r.h);
+			}
+		});
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(ox, oy, pageW, pageH);
+		ctx.clip();
+		this.drawImages(ctx, scale, -ox / scale, -oy / scale);
+		ctx.restore();
 
 		var col, row;
 
@@ -1596,8 +1684,6 @@
 			ctx.restore();
 		}
 
-		var list = this.pieces();
-
 		// Solid cut / trim lines: the outer boundary of each piece (no internal
 		// lines inside a spanning piece, since you do not cut there).
 		if (this.marksVisible()) {
@@ -1606,142 +1692,50 @@
 			ctx.strokeStyle = this.markColorHex();
 			list.forEach(function (p) {
 				var r = pieceRectPx(p);
-				ctx.strokeRect(Math.round(r.x) + 0.5, Math.round(r.y) + 0.5, Math.round(r.w) - 1, Math.round(r.h) - 1);
+				// Round edges, not sizes, so neighbors share one crisp line.
+				var x0 = Math.round(r.x);
+				var y0 = Math.round(r.y);
+				ctx.strokeRect(x0 + 0.5, y0 + 0.5, Math.round(r.x + r.w) - x0, Math.round(r.y + r.h) - y0);
 			});
 		}
 
-		// Selection highlight while choosing pockets to merge.
-		if (s.selectMode && s.selection) {
-			var sr = pieceRectPx(s.selection);
-			ctx.save();
-			ctx.fillStyle = 'rgba(37,99,235,0.22)';
-			ctx.fillRect(sr.x, sr.y, sr.w, sr.h);
-			ctx.setLineDash([5, 3]);
-			ctx.strokeStyle = 'rgba(37,99,235,0.95)';
-			ctx.lineWidth = 2;
-			ctx.strokeRect(sr.x + 1, sr.y + 1, sr.w - 2, sr.h - 2);
-			ctx.restore();
-		}
-	};
-
-	/**
-	 * Per-card preview: cards are laid out on the grid with cut lines marking
-	 * each card boundary. With spanning off the cards sit edge-to-edge so the
-	 * art reads as one connected picture; with spanning on a visual gap is kept
-	 * to distinguish merged pockets and the hidden seam.
-	 */
-	MichiApp.prototype.renderExplodedPreview = function (canvas) {
-		var s = this.state;
-
-		// Lay pieces out on the actual grid: every piece keeps its column/row
-		// position, and a merged span simply fills its block (the gap between
-		// the merged cells is filled in with the continuous art).
-		//
-		// The gap between cards matches the real layout: with spanning off both
-		// gaps are 0 (vGap/hGap return 0) so the cards sit edge-to-edge and the
-		// art reads as one connected picture. With spanning on, the gaps equal
-		// the user's Pocket seam gap (vGap between columns, hGap between rows),
-		// so the preview's white gaps reflect the actual seam width.
-		var unitWmm = this.cellWmm();
-		var unitHmm = this.cellHmm();
-		var gapXmm = this.vGap();
-		var gapYmm = this.hGap();
-		var totalWmm = s.cols * unitWmm + Math.max(0, s.cols - 1) * gapXmm;
-		var totalHmm = s.rows * unitHmm + Math.max(0, s.rows - 1) * gapYmm;
-
-		var list = this.pieces();
-		var layout = list.map(function (p) {
-			var span = p.c1 - p.c0;
-			var down = p.r1 - p.r0;
-			return {
-				p: p,
-				x: p.c0 * (unitWmm + gapXmm),
-				y: p.r0 * (unitHmm + gapYmm),
-				tw: (span + 1) * unitWmm + span * gapXmm,
-				th: (down + 1) * unitHmm + down * gapYmm
-			};
-		});
-		if (totalWmm <= 0) {
-			totalWmm = unitWmm;
-		}
-		if (totalHmm <= 0) {
-			totalHmm = unitHmm;
+		if (s.selectMode) {
+			// Pockets being chosen for a merge.
+			if (s.selection) {
+				var sr = pieceRectPx(s.selection);
+				ctx.save();
+				ctx.fillStyle = 'rgba(37,99,235,0.22)';
+				ctx.fillRect(sr.x, sr.y, sr.w, sr.h);
+				ctx.setLineDash([5, 3]);
+				ctx.strokeStyle = 'rgba(37,99,235,0.95)';
+				ctx.lineWidth = 2;
+				ctx.strokeRect(sr.x + 1, sr.y + 1, sr.w - 2, sr.h - 2);
+				ctx.restore();
+			}
+			return;
 		}
 
-		var maxW = Math.min(this.previewWrap.clientWidth || 480, 560);
-		if (maxW < 200) {
-			maxW = 480;
-		}
-		var scale = maxW / totalWmm;
-		var viewW = maxW;
-		var viewH = totalHmm * scale;
-		var maxH = 520;
-		if (viewH > maxH) {
-			scale = maxH / totalHmm;
-			viewH = maxH;
-			viewW = totalWmm * scale;
-		}
-
-		var dpr = window.devicePixelRatio || 1;
-		canvas.width = Math.round(viewW * dpr);
-		canvas.height = Math.round(viewH * dpr);
-		canvas.style.width = viewW + 'px';
-		canvas.style.height = viewH + 'px';
-		var ctx = canvas.getContext('2d');
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		ctx.clearRect(0, 0, viewW, viewH);
-
-		// Remember the layout so a click can find the image under it.
-		this._previewLayout = {
-			canvas: canvas,
-			ox: 0,
-			oy: 0,
-			cellW: unitWmm * scale,
-			cellH: unitHmm * scale,
-			vGapPx: gapXmm * scale,
-			hGapPx: gapYmm * scale,
-			cols: s.cols,
-			rows: s.rows
-		};
-		this._previewPxPerMm = scale;
-		var markColor = this.markColorHex();
-		var showMarks = this.marksVisible();
-
-		layout.forEach(function (item) {
-			var p = item.p;
-			var tx = item.x * scale;
-			var ty = item.y * scale;
-
-			var contentX = tx;
-			var contentY = ty;
-			var cardWpx = item.tw * scale;
-			var cardHpx = item.th * scale;
-
-			if (this.hasImage(p)) {
-				var pieceCanvas = this.renderPieceCanvas(p);
-				ctx.fillStyle = '#ffffff';
-				ctx.fillRect(contentX, contentY, cardWpx, cardHpx);
-				ctx.drawImage(pieceCanvas, contentX, contentY, cardWpx, cardHpx);
+		// Selected image: outline plus round corner (resize) and bar side (crop) handles.
+		var f = this.frameRect(this.item);
+		ctx.setLineDash([]);
+		ctx.strokeStyle = ACCENT;
+		ctx.lineWidth = 2;
+		ctx.strokeRect(ox + f.x * scale, oy + f.y * scale, f.w * scale, f.h * scale);
+		ctx.fillStyle = '#ffffff';
+		this.handles().forEach(function (h) {
+			var x = ox + h.x * scale;
+			var y = oy + h.y * scale;
+			ctx.beginPath();
+			if (h.id.length === 2) {
+				ctx.arc(x, y, 6, 0, Math.PI * 2);
+			} else if (h.id === 'l' || h.id === 'r') {
+				ctx.rect(x - 3, y - 9, 6, 18);
 			} else {
-				// Gray = empty pocket, which is not printed.
-				ctx.fillStyle = EMPTY_COLOR;
-				ctx.fillRect(contentX, contentY, cardWpx, cardHpx);
+				ctx.rect(x - 9, y - 3, 18, 6);
 			}
-
-			var cardX = contentX;
-			var cardY = contentY;
-
-			// Piece boundary = the cut line (outer edge only). Stroke on the exact
-			// integer boundary so connected cards (no gap) share one crisp divider
-			// instead of two lines 1px apart, and gapped cards stay crisp too.
-			if (showMarks) {
-				ctx.setLineDash([]);
-				ctx.lineWidth = 1;
-				ctx.strokeStyle = markColor;
-				ctx.strokeRect(Math.round(cardX) + 0.5, Math.round(cardY) + 0.5, Math.round(cardWpx), Math.round(cardHpx));
-			}
-		}, this);
-		this.drawActiveOutline(ctx, scale);
+			ctx.fill();
+			ctx.stroke();
+		});
 	};
 
 	/**
@@ -1782,7 +1776,7 @@
 
 	/** Add the current page's tiles to the print output. */
 	MichiApp.prototype.appendPrintTiles = function () {
-		this.items.forEach(this.clampOffset, this); // card size may have changed since editing
+		this.items.forEach(this.clampItem, this); // card size may have changed since editing
 
 		// One printed tile per piece. Spanning pieces print as a single uncut
 		// strip; the seam-gap region inside them is printed but hides behind the

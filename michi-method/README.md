@@ -73,18 +73,19 @@ Example:
 [michi_method cols="3" rows="4" card_width="63" card_height="88" mark_color="black"]
 ```
 
-### Several images on one grid
+### Laying out several images on a page
 
-Drop in or choose several files at once, or use **Add images** later. Each new
-image takes the next free pockets, and the grid grows if there is no room.
-Click an image to select it, then:
+Drop in or choose several files at once, or use **Add images** later. They land
+in open pockets on a 3x3 page as a starting point; then arrange them freely:
 
-- **Choose pockets for this image** and drag across the grid to set which
-  pockets it fills. It is scaled to cover them and cropped at their edges. If
-  that fully covers another image, the two trade places.
-- Drag, zoom, rotate or mirror it without affecting the other images.
+- Drag an image to move it anywhere, across any number of pockets.
+- Pull a corner to resize it, or a side to crop it.
+- Edges snap to pocket edges and to other images (hold Alt to turn that off).
+- **Fill page** covers the whole page; **Bring to front** / **Send to back**
+  control which image shows where they overlap.
 
-Pockets with no image are gray in the preview and are not printed.
+Whatever the layout, the page is sliced along its pockets when printed. Pockets
+with no image are gray in the preview and are not printed.
 
 ### Multiple pages
 
@@ -127,8 +128,7 @@ files. The shipped defaults are a dark palette tuned to match a dark site.
 }
 ```
 
-`--mm-paper` (white) is intentionally kept separate from the chrome colors so
-the image preview and printed output stay correct regardless of theme.
+Printed pockets are always white behind the artwork, whatever colors you choose.
 
 ## Printing tip
 
