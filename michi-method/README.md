@@ -73,13 +73,24 @@ Example:
 [michi_method cols="3" rows="4" card_width="63" card_height="88" mark_color="black"]
 ```
 
-### Printing several images together
+### Several images on one grid
 
-Drop in or choose several files at once, or use **Add images** later. Click a
-thumbnail to edit that image: grid, zoom, position, rotation, mirror and merged
-pockets are kept per image, while card size, seam gaps and cut lines apply to
-all of them. Tiles print in thumbnail order in one continuous flow, so images
-share a page whenever they fit.
+Drop in or choose several files at once, or use **Add images** later. Each new
+image takes the next free pockets, and the grid grows if there is no room.
+Click an image to select it, then:
+
+- **Choose pockets for this image** and drag across the grid to set which
+  pockets it fills. It is scaled to cover them and cropped at their edges. If
+  that fully covers another image, the two trade places.
+- Drag, zoom, rotate or mirror it without affecting the other images.
+
+Pockets with no image are gray in the preview and are not printed.
+
+### Multiple pages
+
+**Add page** starts another page with its own grid, images and merged pockets;
+card size, seam gaps and cut lines apply to every page. All pages print in one
+job, with tiles in one continuous flow, so small pages share a sheet of paper.
 
 ### Spanning pockets (uncut pieces)
 

@@ -54,7 +54,7 @@
 
 .mm-dropzone:hover,
 .mm-dropzone:focus-visible,
-.mm-dropzone.is-dragover {
+.mm-preview.is-dragover .mm-dropzone {
 	border-color: var(--mm-accent);
 	background: var(--mm-surface);
 	outline: none;
@@ -289,7 +289,7 @@
 	font-size: 12px;
 }
 
-/* ---- Image strip (one thumbnail per image in the print job) ---- */
+/* ---- Page strip (one thumbnail per page) ---- */
 .mm-strip {
 	display: none;
 	flex-wrap: wrap;
@@ -298,13 +298,8 @@
 	border-radius: var(--mm-radius-lg);
 }
 
-.michi-method.has-image .mm-strip {
+.michi-method.has-pages .mm-strip {
 	display: flex;
-}
-
-.mm-strip.is-dragover {
-	outline: 2px dashed var(--mm-accent);
-	outline-offset: 4px;
 }
 
 .mm-thumb {
@@ -315,9 +310,11 @@
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	width: 64px;
-	height: 64px;
-	padding: 3px;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 76px;
+	height: 92px;
+	padding: 5px;
 	border: 2px solid var(--mm-border);
 	border-radius: var(--mm-radius);
 	background: var(--mm-surface);
@@ -331,8 +328,14 @@
 
 .mm-thumb-canvas {
 	display: block;
-	max-width: 100%;
-	max-height: 100%;
+	max-width: 64px;
+	max-height: 56px;
+}
+
+.mm-thumb-label {
+	color: var(--mm-label);
+	font-size: 11px;
+	line-height: 1.2;
 }
 
 .mm-thumb-remove {
@@ -360,7 +363,7 @@
 }
 
 .mm-thumb-add {
-	height: 64px;
+	height: 92px;
 	padding: 0 14px;
 	border: 2px dashed var(--mm-border);
 	border-radius: var(--mm-radius);
@@ -412,6 +415,21 @@
 .mm-change-btn:hover {
 	border-color: var(--mm-accent);
 	color: var(--mm-accent);
+}
+
+.michi-method.has-image .mm-preview.is-dragover {
+	border-color: var(--mm-accent);
+}
+
+.mm-image-bar {
+	display: none;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 6px;
+}
+
+.michi-method.has-image .mm-image-bar {
+	display: flex;
 }
 
 .mm-rotate-bar {
@@ -559,7 +577,12 @@
 	justify-content: center;
 }
 
-.mm-step-btn:hover {
+.mm-step-btn:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
+.mm-step-btn:hover:not(:disabled) {
 	border-color: var(--mm-accent);
 	color: var(--mm-accent);
 }

@@ -12,11 +12,11 @@
 	var MM_PER_INCH = 25.4;
 	var PRINT_DPI = 300; // Target resolution for the sliced tile canvases.
 	var PX_PER_MM = PRINT_DPI / MM_PER_INCH;
-	var THUMB_PX = 64; // Image strip thumbnail size (matches .mm-thumb-btn).
+	var THUMB_PX = 64; // Page thumbnail size (matches .mm-thumb-canvas).
+	var EMPTY_COLOR = '#d1d5db'; // Pockets with no image, in previews.
 
-	// Settings each image keeps for itself. Everything else in `state` (card
-	// size, seam gaps, cut lines) is shared by all images in the print job.
-	var IMAGE_KEYS = ['cols', 'rows', 'zoom', 'rotation', 'flipH', 'offsetX', 'offsetY', 'spans'];
+	var MAX_GRID = 20;
+	var AUTO_GRID = 3; // Widest block an image gets by default (one binder page).
 
 	// Common trading-card sizes in millimeters. Several games share the 63x88mm
 	function el(tag, attrs, children) {
@@ -66,15 +66,22 @@
 		};
 	}
 
+	function clampZoom(zoom) {
+		return Math.max(0.1, Math.min(4, zoom));
+	}
+
 	function MichiApp(root) {
 		this.root = root;
-		this.items = []; // every image in the print job, with its own settings
-		this.item = null; // the one being edited; its live values are in state/image
-		this.sourceImage = null; // HTMLImageElement once loaded.
-		this.image = null; // sourceImage with rotation/mirror applied.
+		// Each page has its own grid, merged pockets and images:
+		// {cols, rows, spans, items, item (the selected one)}.
+		// An item is {name, source, image, area, zoom, rotation, flipH, offsetX,
+		// offsetY, z}. `image` is `source` with rotation/mirror applied, `area` is
+		// the block of pockets it fills ({c0,r0,c1,r1} inclusive), and offsets pan
+		// it within that block, in mm. Higher z is drawn on top.
+		this.pages = [this.newPage()];
+		this.page = this.pages[0]; // the page being edited
+		this.topZ = 0;
 		this.state = {
-			cols: parseInt(root.getAttribute('data-default-cols'), 10) || 3,
-			rows: parseInt(root.getAttribute('data-default-rows'), 10) || 1,
 			cardWidthMm: parseFloat(root.getAttribute('data-card-width-mm')) || 63,
 			cardHeightMm: parseFloat(root.getAttribute('data-card-height-mm')) || 88,
 			spanEnabled: root.getAttribute('data-span-enabled') === 'true', // off by default
@@ -90,20 +97,52 @@
 				return '#000000'; // black, none, or anything unrecognized
 			})(root.getAttribute('data-mark-color')),
 			showMarks: root.getAttribute('data-mark-color') !== 'none',
-			zoom: 1, // 1 = true size; only goes below 1 (never upscales)
-			rotation: 0, // image rotation in degrees: 0, 90, 180, 270
-			flipH: false, // mirror the image left-to-right
-			offsetX: 0, // image pan within the grid, in mm (art-area coords)
-			offsetY: 0,
 			units: 'mm',
-			spans: [], // merged pockets: array of {c0,r0,c1,r1} inclusive rectangles
-			selectMode: false, // when true, dragging selects pockets instead of panning
+			selectMode: null, // 'merge' or 'place': dragging selects pockets instead of panning
 			selection: null // committed selection rect {c0,r0,c1,r1} or null
 		};
+		// cols, rows and spans belong to the current page; read and write them
+		// through `state` like every other setting.
+		var self = this;
+		['cols', 'rows', 'spans'].forEach(function (key) {
+			Object.defineProperty(self.state, key, {
+				get: function () { return self.page[key]; },
+				set: function (value) { self.page[key] = value; }
+			});
+		});
 		this.build();
 		this.refreshControlValues();
 		this.renderPreview();
 	}
+
+	// The current page's images and its selected image.
+	['items', 'item'].forEach(function (key) {
+		Object.defineProperty(MichiApp.prototype, key, {
+			get: function () { return this.page[key]; },
+			set: function (value) { this.page[key] = value; }
+		});
+	});
+
+	MichiApp.prototype.newPage = function () {
+		return {
+			cols: parseInt(this.root.getAttribute('data-default-cols'), 10) || 3,
+			rows: parseInt(this.root.getAttribute('data-default-rows'), 10) || 1,
+			spans: [], // merged pockets: array of {c0,r0,c1,r1} inclusive rectangles
+			items: [],
+			item: null
+		};
+	};
+
+	/** Run `fn` with `page` as the current page, then switch back. */
+	MichiApp.prototype.withPage = function (page, fn) {
+		var editing = this.page;
+		this.page = page;
+		try {
+			fn.call(this);
+		} finally {
+			this.page = editing;
+		}
+	};
 
 	/** Printed cell size in mm (the user-entered card size). */
 	MichiApp.prototype.cellWmm = function () {
@@ -140,7 +179,7 @@
 
 	MichiApp.prototype.updateZoomLabel = function () {
 		if (this.zoomValue) {
-			this.zoomValue.textContent = Math.round(this.state.zoom * 100) + '%';
+			this.zoomValue.textContent = Math.round((this.item ? this.item.zoom : 1) * 100) + '%';
 		}
 	};
 
@@ -193,28 +232,8 @@
 			}
 		});
 
-		// Strip of loaded images. It accepts drops too, since the dropzone is
-		// hidden once an image is loaded.
-		this.strip = el('div', { class: 'mm-strip', role: 'group', 'aria-label': 'Images to print' });
-		[this.dropzone, this.strip].forEach(function (target) {
-			['dragenter', 'dragover'].forEach(function (evt) {
-				target.addEventListener(evt, function (e) {
-					e.preventDefault();
-					target.classList.add('is-dragover');
-				});
-			});
-			['dragleave', 'drop'].forEach(function (evt) {
-				target.addEventListener(evt, function (e) {
-					e.preventDefault();
-					target.classList.remove('is-dragover');
-				});
-			});
-			target.addEventListener('drop', function (e) {
-				if (e.dataTransfer) {
-					self.addFiles(e.dataTransfer.files);
-				}
-			});
-		});
+		// One thumbnail per page.
+		this.strip = el('div', { class: 'mm-strip', role: 'group', 'aria-label': 'Pages' });
 
 		// The dropzone and the preview share one box (appended together below):
 		// the dropzone is the empty state, the grid takes over once an image loads.
@@ -224,7 +243,9 @@
 		this.zoomValue = el('span', { class: 'mm-range-value' });
 		this.zoomInput.addEventListener('input', function () {
 			var pct = parseInt(self.zoomInput.value, 10) || 100;
-			self.state.zoom = Math.max(0.1, Math.min(4, pct / 100));
+			if (self.item) {
+				self.item.zoom = clampZoom(pct / 100);
+			}
 			self.updateZoomLabel();
 			self.renderPreview();
 		});
@@ -240,15 +261,17 @@
 		// right next to the grid. They stay in sync with the top number inputs.
 		this.colStepValue = el('span', { class: 'mm-step-value' });
 		this.rowStepValue = el('span', { class: 'mm-step-value' });
+		this.colMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', onClick: function () { self.nudgeGrid(-1, 0); } });
+		this.rowMinus = el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', onClick: function () { self.nudgeGrid(0, -1); } });
 		this.colStepper = el('div', { class: 'mm-stepper mm-stepper--cols' }, [
 			el('span', { class: 'mm-step-label', text: 'Cols' }),
 			el('button', { type: 'button', class: 'mm-step-btn', text: '+', title: 'Add column', onClick: function () { self.nudgeGrid(1, 0); } }),
 			this.colStepValue,
-			el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', title: 'Remove column', onClick: function () { self.nudgeGrid(-1, 0); } })
+			this.colMinus
 		]);
 		this.rowStepper = el('div', { class: 'mm-stepper mm-stepper--rows' }, [
 			el('span', { class: 'mm-step-label', text: 'Rows' }),
-			el('button', { type: 'button', class: 'mm-step-btn', text: '\u2212', title: 'Remove row', onClick: function () { self.nudgeGrid(0, -1); } }),
+			this.rowMinus,
 			this.rowStepValue,
 			el('button', { type: 'button', class: 'mm-step-btn', text: '+', title: 'Add row', onClick: function () { self.nudgeGrid(0, 1); } })
 		]);
@@ -259,6 +282,21 @@
 		]);
 
 		this.previewHint = el('div', { class: 'mm-preview-hint', text: 'Drag the image to reposition it within the grid.' });
+
+		// Choose which block of pockets the selected image fills.
+		this.placeButton = el('button', {
+			type: 'button',
+			class: 'mm-span-btn',
+			onClick: function () {
+				self.setSelectMode(self.state.selectMode === 'place' ? null : 'place');
+			}
+		});
+
+		this.imageBar = el('div', { class: 'mm-image-bar' }, [
+			el('button', { type: 'button', class: 'mm-span-btn', text: '+ Add images', onClick: function () { self.fileInput.click(); } }),
+			this.placeButton,
+			el('button', { type: 'button', class: 'mm-span-btn', text: 'Remove image', onClick: function () { self.removeItem(self.item); } })
+		]);
 
 		// "Change image" lives in the corner of the preview box (only with an image).
 		this.changeButton = el('button', {
@@ -296,10 +334,30 @@
 			this.rotateBar,
 			zoomBar,
 			this.gridStage,
+			this.imageBar,
 			this.previewHint
 		]);
 
-		// Controls first, then the image strip and the combined upload/preview box.
+		// Files can be dropped anywhere on the box, with or without images in it.
+		['dragenter', 'dragover'].forEach(function (evt) {
+			self.previewWrap.addEventListener(evt, function (e) {
+				e.preventDefault();
+				self.previewWrap.classList.add('is-dragover');
+			});
+		});
+		['dragleave', 'drop'].forEach(function (evt) {
+			self.previewWrap.addEventListener(evt, function (e) {
+				e.preventDefault();
+				self.previewWrap.classList.remove('is-dragover');
+			});
+		});
+		this.previewWrap.addEventListener('drop', function (e) {
+			if (e.dataTransfer) {
+				self.addFiles(e.dataTransfer.files);
+			}
+		});
+
+		// Controls first, then the page strip and the combined upload/preview box.
 		this.tool.appendChild(this.buildControls());
 		this.tool.appendChild(this.strip);
 		this.tool.appendChild(this.previewWrap);
@@ -416,7 +474,7 @@
 			class: 'mm-span-btn',
 			text: 'Select pockets',
 			onClick: function () {
-				self.setSelectMode(!self.state.selectMode);
+				self.setSelectMode(self.state.selectMode === 'merge' ? null : 'merge');
 			}
 		});
 		this.mergeButton = el('button', {
@@ -508,50 +566,174 @@
 	};
 
 	/**
-	 * Pick a sensible default grid from the image's true (100%) print size:
-	 * how many cards it naturally covers at PRINT_DPI, capped at 3x3. The user
-	 * can expand beyond that with the steppers. Clears any spans.
+	 * A sensible block of pockets for an image, from its true (100%) print size:
+	 * how many cards it naturally covers at PRINT_DPI, capped at 3x3.
 	 */
-	MichiApp.prototype.applyDefaultGrid = function () {
-		if (!this.image) {
-			return;
-		}
-		var s = this.state;
-		var physWmm = this.image.width / PX_PER_MM;
-		var physHmm = this.image.height / PX_PER_MM;
-		var cols = Math.round(physWmm / this.cellWmm());
-		var rows = Math.round(physHmm / this.cellHmm());
-		s.cols = Math.max(1, Math.min(3, cols || 1));
-		s.rows = Math.max(1, Math.min(3, rows || 1));
+	MichiApp.prototype.naturalSize = function (image) {
+		var cols = Math.round(image.width / PX_PER_MM / this.cellWmm());
+		var rows = Math.round(image.height / PX_PER_MM / this.cellHmm());
+		return {
+			cols: Math.max(1, Math.min(AUTO_GRID, cols || 1)),
+			rows: Math.max(1, Math.min(AUTO_GRID, rows || 1))
+		};
+	};
+
+	/** Size the grid to a lone image and let it fill every pocket. */
+	MichiApp.prototype.fitGridTo = function (item) {
+		var size = this.naturalSize(item.image);
+		this.state.cols = size.cols;
+		this.state.rows = size.rows;
 		this.clearSpans();
+		item.area = this.fullArea();
+	};
+
+	MichiApp.prototype.fullArea = function () {
+		return { c0: 0, r0: 0, c1: this.state.cols - 1, r1: this.state.rows - 1 };
+	};
+
+	/** True when `item` is the only image and it fills the whole grid. */
+	MichiApp.prototype.ownsGrid = function (item) {
+		var a = item.area;
+		return (
+			this.items.length === 1 && this.items[0] === item &&
+			a.c0 === 0 && a.r0 === 0 && a.c1 === this.state.cols - 1 && a.r1 === this.state.rows - 1
+		);
+	};
+
+	/**
+	 * Find pockets for a new image: a free block of its natural size, else new
+	 * columns (up to a binder page wide), else new rows, else any free pocket.
+	 * Returns null when the grid is full.
+	 */
+	MichiApp.prototype.findArea = function (image) {
+		var s = this.state;
+		var self = this;
+		var size = this.naturalSize(image);
+
+		function block(c, r, cols, rows) {
+			return { c0: c, r0: r, c1: c + cols - 1, r1: r + rows - 1 };
+		}
+		function firstFree(cols, rows) {
+			for (var r = 0; r + rows <= s.rows; r++) {
+				for (var c = 0; c + cols <= s.cols; c++) {
+					var area = block(c, r, cols, rows);
+					if (!self.hasImage(area)) {
+						return area;
+					}
+				}
+			}
+			return null;
+		}
+
+		var area = firstFree(size.cols, size.rows);
+		if (!area && s.cols + size.cols <= AUTO_GRID) {
+			area = block(s.cols, 0, size.cols, size.rows);
+		} else if (!area && s.rows + size.rows <= MAX_GRID) {
+			area = block(0, s.rows, size.cols, size.rows);
+		}
+		area = area || firstFree(1, 1);
+		if (area) {
+			s.cols = Math.max(s.cols, area.c1 + 1);
+			s.rows = Math.max(s.rows, area.r1 + 1);
+		}
+		return area;
+	};
+
+	/** Whether any image covers part of a pocket rectangle. */
+	MichiApp.prototype.hasImage = function (rect) {
+		return this.items.some(function (item) {
+			return rectsIntersect(item.area, rect);
+		});
+	};
+
+	/** Images from bottom to top. */
+	MichiApp.prototype.paintOrder = function () {
+		return this.items.slice().sort(function (a, b) {
+			return a.z - b.z;
+		});
+	};
+
+	/** The image showing in a pocket, or null if the pocket is empty. */
+	MichiApp.prototype.itemAt = function (col, row) {
+		var cell = { c0: col, r0: row, c1: col, r1: row };
+		return this.paintOrder().filter(function (item) {
+			return rectsIntersect(item.area, cell);
+		}).pop() || null;
+	};
+
+	/** Whether any pocket shows this image (it may be covered by others). */
+	MichiApp.prototype.isVisible = function (item) {
+		for (var r = item.area.r0; r <= item.area.r1; r++) {
+			for (var c = item.area.c0; c <= item.area.c1; c++) {
+				if (this.itemAt(c, r) === item) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	/**
+	 * Move an image to a block of pockets, scaled to cover it. An image that
+	 * ends up completely covered trades places with it, or failing that moves
+	 * to the next free pockets, so nothing becomes impossible to select.
+	 */
+	MichiApp.prototype.placeItem = function (item, area) {
+		var vacated = item.area;
+		item.area = area;
+		item.z = ++this.topZ;
+		this.fillArea(item);
+		this.items.forEach(function (other) {
+			if (this.isVisible(other)) {
+				return;
+			}
+			var covered = other.area;
+			other.area = vacated;
+			if (!this.isVisible(other)) {
+				other.area = covered;
+				other.area = this.findArea(other.image) || covered;
+			}
+			this.fillArea(other);
+		}, this);
+	};
+
+	/** Zoom and center an image so it just covers its block of pockets. */
+	MichiApp.prototype.fillArea = function (item) {
+		var rect = this.pieceRectMm(item.area);
+		item.zoom = clampZoom(Math.max(
+			(rect.wMm * PX_PER_MM) / item.image.width,
+			(rect.hMm * PX_PER_MM) / item.image.height
+		));
+		item.offsetX = 0;
+		item.offsetY = 0;
 	};
 
 	/**
 	 * Rotate the image 90 degrees. dir = 1 (clockwise) or -1 (counter-clockwise).
-	 * We render a rotated copy into a canvas and use it as `this.image`, so the
+	 * We render a rotated copy into a canvas and use it as `item.image`, so the
 	 * rest of the pipeline (which reads width/height and draws it) is unchanged.
 	 */
 	MichiApp.prototype.rotate = function (dir) {
-		if (!this.sourceImage) {
+		if (!this.item) {
 			return;
 		}
-		this.state.rotation = (this.state.rotation + dir * 90 + 360) % 360;
-		this.image = this.buildTransformedImage();
-		this.state.offsetX = 0;
-		this.state.offsetY = 0;
+		this.item.rotation = (this.item.rotation + dir * 90 + 360) % 360;
+		this.item.image = this.buildTransformedImage(this.item);
+		this.item.offsetX = 0;
+		this.item.offsetY = 0;
 		this.renderStrip();
 		this.renderPreview();
 	};
 
 	/** Mirror the image left-to-right. */
 	MichiApp.prototype.flip = function () {
-		if (!this.sourceImage) {
+		if (!this.item) {
 			return;
 		}
-		this.state.flipH = !this.state.flipH;
-		this.image = this.buildTransformedImage();
-		this.state.offsetX = 0;
-		this.state.offsetY = 0;
+		this.item.flipH = !this.item.flipH;
+		this.item.image = this.buildTransformedImage(this.item);
+		this.item.offsetX = 0;
+		this.item.offsetY = 0;
 		this.renderStrip();
 		this.renderPreview();
 	};
@@ -561,13 +743,10 @@
 	 * applied, so the rest of the pipeline (which reads width/height and draws
 	 * it) is unchanged. The mirror is applied in source space, then rotation.
 	 */
-	MichiApp.prototype.buildTransformedImage = function () {
-		var src = this.sourceImage;
-		var deg = this.state.rotation;
-		var flip = this.state.flipH;
-		if (!src) {
-			return null;
-		}
+	MichiApp.prototype.buildTransformedImage = function (item) {
+		var src = item.source;
+		var deg = item.rotation;
+		var flip = item.flipH;
 		if (deg === 0 && !flip) {
 			return src;
 		}
@@ -587,10 +766,34 @@
 		return canvas;
 	};
 
-	/** Add or remove columns/rows from the grid (clamped to 1..20). */
+	/** Whether the last column/row can go without losing an image entirely. */
+	MichiApp.prototype.canShrink = function (dCols, dRows) {
+		var cols = this.state.cols - dCols;
+		var rows = this.state.rows - dRows;
+		return cols >= 1 && rows >= 1 && this.items.every(function (item) {
+			return item.area.c0 < cols && item.area.r0 < rows;
+		});
+	};
+
+	/** Add or remove columns/rows from the grid (clamped to 1..MAX_GRID). */
 	MichiApp.prototype.nudgeGrid = function (dCols, dRows) {
-		this.state.cols = Math.max(1, Math.min(20, this.state.cols + dCols));
-		this.state.rows = Math.max(1, Math.min(20, this.state.rows + dRows));
+		var s = this.state;
+		if ((dCols < 0 || dRows < 0) && !this.canShrink(-dCols, -dRows)) {
+			return;
+		}
+		// A lone image that fills the grid keeps filling it. Otherwise images
+		// stay put: new pockets start empty, and removed ones are cropped off.
+		var follow = this.item && this.ownsGrid(this.item);
+		s.cols = Math.max(1, Math.min(MAX_GRID, s.cols + dCols));
+		s.rows = Math.max(1, Math.min(MAX_GRID, s.rows + dRows));
+		if (follow) {
+			this.item.area = this.fullArea();
+		} else {
+			this.items.forEach(function (item) {
+				item.area.c1 = Math.min(item.area.c1, s.cols - 1);
+				item.area.r1 = Math.min(item.area.r1, s.rows - 1);
+			});
+		}
 		this.clearSpans(); // pocket indices change with the grid
 		this.refreshControlValues();
 		this.renderPreview();
@@ -599,7 +802,13 @@
 	MichiApp.prototype.refreshControlValues = function () {
 		this.colStepValue.textContent = this.state.cols;
 		this.rowStepValue.textContent = this.state.rows;
-		this.zoomInput.value = Math.round(this.state.zoom * 100);
+		this.colMinus.disabled = !this.canShrink(1, 0);
+		this.rowMinus.disabled = !this.canShrink(0, 1);
+		this.colMinus.title = this.colMinus.disabled && this.state.cols > 1
+			? 'Move or remove the image in the last column first' : 'Remove column';
+		this.rowMinus.title = this.rowMinus.disabled && this.state.rows > 1
+			? 'Move or remove the image in the last row first' : 'Remove row';
+		this.zoomInput.value = Math.round((this.item ? this.item.zoom : 1) * 100);
 		this.updateZoomLabel();
 		this.markShowToggle.checked = this.state.showMarks;
 		this.markColorInput.value = this.state.markColor;
@@ -666,141 +875,164 @@
 		});
 	};
 
-	/** Add images to the print job and start editing the first new one. */
+	/** Add images to the current page and select the first new one. */
 	MichiApp.prototype.addFiles = function (files) {
 		var self = this;
+		var page = this.page;
 		this.readImages(files, function (loaded) {
-			self.stashItem();
-			var firstNew = self.items.length;
+			if (self.pages.indexOf(page) < 0) {
+				return; // page removed while the files were loading
+			}
+			self.page = page;
+			var firstNew = null;
+			var noRoom = [];
 			loaded.forEach(function (entry) {
-				var item = {};
+				var item = { zoom: 1, z: ++self.topZ };
+				self.setArtwork(item, entry);
+				if (!self.items.length) {
+					self.fitGridTo(item);
+				} else {
+					item.area = self.findArea(item.image);
+				}
+				if (!item.area) {
+					noRoom.push(entry.name);
+					return;
+				}
 				self.items.push(item);
-				self.useItem(item);
-				self.state.zoom = 1;
-				self.setSourceImage(entry);
-				self.stashItem();
+				firstNew = firstNew || item;
 			});
-			self.selectItem(firstNew);
+			self.selectItem(firstNew || self.item);
+			if (noRoom.length) {
+				window.alert('No room left on this page for: ' + noRoom.join(', '));
+			}
 		});
 	};
 
-	/** Swap the artwork of the image being edited ("Change image"). */
+	/** Swap the artwork of the selected image ("Change image"). */
 	MichiApp.prototype.replaceFile = function (files) {
 		var self = this;
+		var page = this.page;
 		var item = this.item;
 		this.readImages(files, function (loaded) {
-			var index = self.items.indexOf(item);
-			if (index < 0) {
+			if (self.pages.indexOf(page) < 0 || page.items.indexOf(item) < 0) {
 				return; // removed while the file was loading
 			}
-			self.stashItem();
-			self.useItem(item);
-			self.setSourceImage(loaded[0]);
-			self.selectItem(index);
-		});
-	};
-
-	/** Point the current image at new artwork and reset its placement. */
-	MichiApp.prototype.setSourceImage = function (entry) {
-		this.item.name = entry.name;
-		this.sourceImage = entry.img;
-		this.image = entry.img;
-		this.state.rotation = 0;
-		this.state.flipH = false;
-		this.state.offsetX = 0;
-		this.state.offsetY = 0;
-		this.applyDefaultGrid();
-	};
-
-	/** Save the working image and its settings back to its item. */
-	MichiApp.prototype.stashItem = function () {
-		var item = this.item;
-		var s = this.state;
-		if (!item) {
-			return;
-		}
-		item.sourceImage = this.sourceImage;
-		item.image = this.image;
-		IMAGE_KEYS.forEach(function (key) {
-			item[key] = s[key];
-		});
-	};
-
-	/** Load an item into the working image/state. Stash the old one first. */
-	MichiApp.prototype.useItem = function (item) {
-		var s = this.state;
-		this.item = item;
-		this.sourceImage = (item && item.sourceImage) || null;
-		this.image = (item && item.image) || null;
-		IMAGE_KEYS.forEach(function (key) {
-			if (item && key in item) {
-				s[key] = item[key];
+			self.page = page;
+			self.setArtwork(item, loaded[0]);
+			if (self.ownsGrid(item)) {
+				self.fitGridTo(item);
+			} else {
+				self.fillArea(item);
 			}
+			self.selectItem(item);
 		});
 	};
 
-	/** Switch the editor to the image at `index`. */
-	MichiApp.prototype.selectItem = function (index) {
-		this.stashItem();
-		this.useItem(this.items[index]);
-		this.state.selectMode = false;
+	/** Point an item at new artwork and reset its orientation and position. */
+	MichiApp.prototype.setArtwork = function (item, entry) {
+		item.name = entry.name;
+		item.source = entry.img;
+		item.image = entry.img;
+		item.rotation = 0;
+		item.flipH = false;
+		item.offsetX = 0;
+		item.offsetY = 0;
+	};
+
+	/** Make `item` the one the zoom, rotate and placement controls act on. */
+	MichiApp.prototype.selectItem = function (item) {
+		this.item = item;
+		this.state.selectMode = null;
 		this.state.selection = null;
 		this.refreshItems();
 	};
 
-	/** Remove an image; removing the last one returns to the empty state. */
-	MichiApp.prototype.removeItem = function (index) {
-		var removed = this.items.splice(index, 1)[0];
-		if (removed === this.item) {
-			this.useItem(this.items[Math.min(index, this.items.length - 1)] || null);
-			this.state.selectMode = false;
-			this.state.selection = null;
-		}
-		this.refreshItems();
+	/** Remove an image; removing a page's last one returns it to the empty state. */
+	MichiApp.prototype.removeItem = function (item) {
+		var index = this.items.indexOf(item);
+		this.items.splice(index, 1);
+		this.selectItem(
+			item === this.item ? this.items[Math.min(index, this.items.length - 1)] || null : this.item
+		);
 	};
 
-	/** Sync everything that depends on which images are loaded. */
+	/** Switch the editor to a page. */
+	MichiApp.prototype.selectPage = function (page) {
+		this.page = page;
+		this.selectItem(this.item);
+	};
+
+	MichiApp.prototype.addPage = function () {
+		var page = this.newPage();
+		this.pages.push(page);
+		this.selectPage(page);
+	};
+
+	/** Remove a page. There is always at least one, even if empty. */
+	MichiApp.prototype.removePage = function (page) {
+		var index = this.pages.indexOf(page);
+		this.pages.splice(index, 1);
+		if (!this.pages.length) {
+			this.pages.push(this.newPage());
+		}
+		this.selectPage(page === this.page ? this.pages[Math.min(index, this.pages.length - 1)] : this.page);
+	};
+
+	/** Sync everything that depends on which pages and images exist. */
 	MichiApp.prototype.refreshItems = function () {
-		var count = this.items.length;
-		this.root.classList.toggle('has-image', count > 0);
-		this.printButton.disabled = count === 0;
-		this.printButton.textContent = count > 1 ? 'Print Tiles (' + count + ' images)' : 'Print Tiles';
+		var filled = this.pages.filter(function (page) {
+			return page.items.length > 0;
+		}).length;
+		this.root.classList.toggle('has-image', this.items.length > 0);
+		this.root.classList.toggle('has-pages', filled > 0 || this.pages.length > 1);
+		this.printButton.disabled = !filled;
+		this.printButton.textContent = filled > 1 ? 'Print Tiles (' + filled + ' pages)' : 'Print Tiles';
 		this.refreshControlValues();
 		this.renderStrip();
 		this.renderPreview();
 	};
 
-	/** Thumbnails of every image in the print job, plus an "add" button. */
+	/** Draw a miniature of the current page. */
+	MichiApp.prototype.drawPageThumb = function (canvas) {
+		var art = this.artSizeMm();
+		var scale = (THUMB_PX * 2) / Math.max(art.w, art.h);
+		canvas.width = Math.max(1, Math.round(art.w * scale));
+		canvas.height = Math.max(1, Math.round(art.h * scale));
+		var ctx = canvas.getContext('2d');
+		ctx.fillStyle = EMPTY_COLOR;
+		ctx.fillRect(0, 0, canvas.width, canvas.height);
+		this.drawImages(ctx, scale, 0, 0);
+	};
+
+	/** A thumbnail for every page, plus an "add" button. */
 	MichiApp.prototype.renderStrip = function () {
 		var self = this;
 		this.strip.innerHTML = '';
-		this.items.forEach(function (item, index) {
-			var active = item === self.item;
-			// The edited image's live copy may be newer than its stashed one.
-			var image = active ? self.image : item.image;
-			var fit = Math.min(1, (THUMB_PX * 2) / Math.max(image.width, image.height));
+		this.pages.forEach(function (page, index) {
+			var active = page === self.page;
+			var label = 'Page ' + (index + 1);
 			var thumb = el('canvas', { class: 'mm-thumb-canvas' });
-			thumb.width = Math.max(1, Math.round(image.width * fit));
-			thumb.height = Math.max(1, Math.round(image.height * fit));
-			thumb.getContext('2d').drawImage(image, 0, 0, thumb.width, thumb.height);
-
+			self.withPage(page, function () {
+				this.drawPageThumb(thumb);
+			});
+			if (active) {
+				self.activeThumb = thumb; // renderPreview keeps this one live
+			}
 			self.strip.appendChild(
 				el('div', { class: 'mm-thumb' + (active ? ' is-active' : '') }, [
 					el('button', {
 						type: 'button',
 						class: 'mm-thumb-btn',
-						title: item.name,
-						'aria-label': 'Edit image ' + (index + 1) + ': ' + item.name,
 						'aria-pressed': active ? 'true' : 'false',
-						onClick: function () { self.selectItem(index); }
-					}, [thumb]),
+						onClick: function () { self.selectPage(page); }
+					}, [thumb, el('span', { class: 'mm-thumb-label', text: label })]),
 					el('button', {
 						type: 'button',
 						class: 'mm-thumb-remove',
 						text: '\u00D7',
-						title: 'Remove image',
-						'aria-label': 'Remove image ' + (index + 1) + ': ' + item.name,
-						onClick: function () { self.removeItem(index); }
+						title: 'Remove page',
+						'aria-label': 'Remove ' + label.toLowerCase(),
+						onClick: function () { self.removePage(page); }
 					})
 				])
 			);
@@ -809,9 +1041,9 @@
 			el('button', {
 				type: 'button',
 				class: 'mm-thumb-add',
-				text: '+ Add images',
-				title: 'Print more images on the same pages',
-				onClick: function () { self.fileInput.click(); }
+				text: '+ Add page',
+				title: 'Add another page with its own grid',
+				onClick: function () { self.addPage(); }
 			})
 		);
 	};
@@ -910,12 +1142,10 @@
 		return !(a.c1 < b.c0 || a.c0 > b.c1 || a.r1 < b.r0 || a.r0 > b.r1);
 	}
 
-	/** Toggle the pocket-selection mode (vs image panning). */
-	MichiApp.prototype.setSelectMode = function (on) {
-		this.state.selectMode = !!on;
-		if (!this.state.selectMode) {
-			this.state.selection = null;
-		}
+	/** Set the pocket-selection mode: 'merge', 'place', or null for panning. */
+	MichiApp.prototype.setSelectMode = function (mode) {
+		this.state.selectMode = mode;
+		this.state.selection = null;
 		// renderPreview shows the assembled grid while selecting (needed to pick
 		// pockets) and the per-card view otherwise.
 		this.renderPreview();
@@ -925,7 +1155,7 @@
 	MichiApp.prototype.setSpanEnabled = function (on) {
 		this.state.spanEnabled = !!on;
 		if (!this.state.spanEnabled) {
-			this.state.selectMode = false;
+			this.state.selectMode = null;
 			this.state.selection = null;
 		}
 		this.syncSpanControls();
@@ -983,7 +1213,7 @@
 		if (!this.selectToggle) {
 			return;
 		}
-		var on = this.state.selectMode;
+		var on = this.state.selectMode === 'merge';
 		this.selectToggle.classList.toggle('is-active', on);
 		this.selectToggle.textContent = on ? 'Done selecting' : 'Select pockets';
 		var hasSel = !!this.state.selection;
@@ -1007,19 +1237,52 @@
 	};
 
 	/**
-	 * Clamp the pan offset so the image keeps covering the grid (cover) or
-	 * stays within it (contain). Offsets are stored in mm (art-area coords).
+	 * Clamp an image's pan offset so it keeps covering its block of pockets
+	 * (when larger) or stays within it (when smaller).
 	 */
-	MichiApp.prototype.clampOffset = function () {
-		if (!this.image) {
+	MichiApp.prototype.clampOffset = function (item) {
+		var rect = this.pieceRectMm(item.area);
+		var place = placementMm(rect.wMm, rect.hMm, item.image.width, item.image.height, item.zoom, 0, 0);
+		var maxX = Math.abs(place.dW - rect.wMm) / 2;
+		var maxY = Math.abs(place.dH - rect.hMm) / 2;
+		item.offsetX = Math.max(-maxX, Math.min(maxX, item.offsetX));
+		item.offsetY = Math.max(-maxY, Math.min(maxY, item.offsetY));
+	};
+
+	/**
+	 * Draw every image, each cropped to its block of pockets. `scale` is pixels
+	 * per mm; (originX, originY) is the grid position, in mm, of the canvas's
+	 * top-left corner.
+	 */
+	MichiApp.prototype.drawImages = function (ctx, scale, originX, originY) {
+		this.paintOrder().forEach(function (item) {
+			var rect = this.pieceRectMm(item.area);
+			var pm = placementMm(
+				rect.wMm, rect.hMm, item.image.width, item.image.height, item.zoom, item.offsetX, item.offsetY
+			);
+			var x = (rect.xMm - originX) * scale;
+			var y = (rect.yMm - originY) * scale;
+			ctx.save();
+			ctx.beginPath();
+			ctx.rect(x, y, rect.wMm * scale, rect.hMm * scale);
+			ctx.clip();
+			ctx.drawImage(item.image, x + pm.dx * scale, y + pm.dy * scale, pm.dW * scale, pm.dH * scale);
+			ctx.restore();
+		}, this);
+	};
+
+	/** Outline the selected image's pockets, when there is more than one image. */
+	MichiApp.prototype.drawActiveOutline = function (ctx, scale) {
+		if (this.items.length < 2) {
 			return;
 		}
-		var art = this.artSizeMm();
-		var place = placementMm(art.w, art.h, this.image.width, this.image.height, this.state.zoom, 0, 0);
-		var maxX = Math.abs(place.dW - art.w) / 2;
-		var maxY = Math.abs(place.dH - art.h) / 2;
-		this.state.offsetX = Math.max(-maxX, Math.min(maxX, this.state.offsetX));
-		this.state.offsetY = Math.max(-maxY, Math.min(maxY, this.state.offsetY));
+		var rect = this.pieceRectMm(this.item.area);
+		ctx.save();
+		ctx.setLineDash([]);
+		ctx.lineWidth = 3;
+		ctx.strokeStyle = '#2f8fe0';
+		ctx.strokeRect(rect.xMm * scale + 1.5, rect.yMm * scale + 1.5, rect.wMm * scale - 3, rect.hMm * scale - 3);
+		ctx.restore();
 	};
 
 	/**
@@ -1050,7 +1313,7 @@
 		var canvas = this.previewCanvas;
 
 		canvas.addEventListener('pointerdown', function (e) {
-			if (!self.image) {
+			if (!self.item) {
 				return;
 			}
 			if (self.state.selectMode) {
@@ -1063,6 +1326,15 @@
 				self.state.selection = { c0: cell.col, r0: cell.row, c1: cell.col, r1: cell.row };
 				self.renderPreview();
 			} else {
+				// Grab whichever image is under the pointer, selecting it first.
+				var hit = self.cellFromEvent(e);
+				var target = hit && self.itemAt(hit.col, hit.row);
+				if (!target) {
+					return;
+				}
+				if (target !== self.item) {
+					self.selectItem(target);
+				}
 				mode = 'pan';
 				lastX = e.clientX;
 				lastY = e.clientY;
@@ -1075,7 +1347,7 @@
 		});
 
 		canvas.addEventListener('pointermove', function (e) {
-			if (!mode || !self.image) {
+			if (!mode || !self.item) {
 				return;
 			}
 			if (mode === 'select') {
@@ -1092,16 +1364,24 @@
 				self.renderPreview();
 			} else {
 				var ppm = self._previewPxPerMm || 1;
-				self.state.offsetX += (e.clientX - lastX) / ppm;
-				self.state.offsetY += (e.clientY - lastY) / ppm;
+				self.item.offsetX += (e.clientX - lastX) / ppm;
+				self.item.offsetY += (e.clientY - lastY) / ppm;
 				lastX = e.clientX;
 				lastY = e.clientY;
 				self.renderPreview();
 			}
 		});
 
-		function endDrag() {
+		function endDrag(e) {
 			if (mode) {
+				if (self.state.selectMode === 'place') {
+					// Releasing the drag is the whole gesture; no confirm step.
+					if (e.type === 'pointerup' && self.state.selection) {
+						self.placeItem(self.item, self.state.selection);
+					}
+					self.setSelectMode(null);
+					self.refreshControlValues();
+				}
 				mode = null;
 				startCell = null;
 				canvas.classList.remove('is-dragging');
@@ -1119,17 +1399,17 @@
 	 */
 	MichiApp.prototype.updateQuality = function () {
 		var node = this.qualityEl;
-		if (!this.image) {
+		if (!this.item) {
 			node.style.display = 'none';
 			return;
 		}
 		node.style.display = '';
 		node.innerHTML = '';
 
-		var z = this.state.zoom;
+		var z = this.item.zoom;
 		var dpi = Math.round(PRINT_DPI / z);
-		var wmm = (this.image.width / PX_PER_MM) * z;
-		var hmm = (this.image.height / PX_PER_MM) * z;
+		var wmm = (this.item.image.width / PX_PER_MM) * z;
+		var hmm = (this.item.image.height / PX_PER_MM) * z;
 		var sizeStr =
 			this.state.units === 'in'
 				? round(wmm / MM_PER_INCH, 2) + ' x ' + round(hmm / MM_PER_INCH, 2) + ' in'
@@ -1159,7 +1439,7 @@
 
 	MichiApp.prototype.renderPreview = function () {
 		var canvas = this.previewCanvas;
-		if (!this.image) {
+		if (!this.item) {
 			// Empty state: the dropzone shows (CSS, based on .has-image).
 			canvas.style.display = 'none';
 			if (this.qualityEl) {
@@ -1169,7 +1449,8 @@
 		}
 		canvas.style.display = 'block';
 
-		this.clampOffset();
+		this.items.forEach(this.clampOffset, this);
+		this.drawPageThumb(this.activeThumb);
 
 		// Per-card is the only preview, except while selecting pockets to span,
 		// which needs the assembled grid to pick from.
@@ -1181,10 +1462,18 @@
 
 		canvas.classList.toggle('is-selecting', !!this.state.selectMode);
 		if (this.previewHint) {
-			this.previewHint.textContent = this.state.selectMode
-				? 'Drag across pockets to select them, then Merge or Split.'
-				: 'Drag the image to reposition it within the grid.';
+			var hint = 'Drag the image to reposition it within the grid.';
+			if (this.state.selectMode === 'merge') {
+				hint = 'Drag across pockets to select them, then Merge or Split.';
+			} else if (this.state.selectMode === 'place') {
+				hint = 'Drag across the pockets "' + this.item.name + '" should fill.';
+			} else if (this.items.length > 1) {
+				hint = 'Click an image to select it, or drag it to reposition it within its pockets.';
+			}
+			this.previewHint.textContent = hint;
 		}
+		this.placeButton.textContent = this.state.selectMode === 'place' ? 'Cancel' : 'Choose pockets for this image';
+		this.placeButton.classList.toggle('is-active', this.state.selectMode === 'place');
 		this.updateSpanControls();
 		this.updateQuality();
 	};
@@ -1255,11 +1544,10 @@
 			};
 		}
 
-		// Background + image, placed at its true size scaled by zoom and panned.
+		// Background + images.
 		ctx.fillStyle = '#ffffff';
 		ctx.fillRect(0, 0, viewW, viewH);
-		var pm = placementMm(art.w, art.h, this.image.width, this.image.height, s.zoom, s.offsetX, s.offsetY);
-		ctx.drawImage(this.image, ox + pm.dx * scale, oy + pm.dy * scale, pm.dW * scale, pm.dH * scale);
+		this.drawImages(ctx, scale, 0, 0);
 
 		var col, row;
 
@@ -1403,8 +1691,18 @@
 		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		ctx.clearRect(0, 0, viewW, viewH);
 
-		// The exploded view is not interactive for selection.
-		this._previewLayout = null;
+		// Remember the layout so a click can find the image under it.
+		this._previewLayout = {
+			canvas: canvas,
+			ox: 0,
+			oy: 0,
+			cellW: unitWmm * scale,
+			cellH: unitHmm * scale,
+			vGapPx: gapXmm * scale,
+			hGapPx: gapYmm * scale,
+			cols: s.cols,
+			rows: s.rows
+		};
 		this._previewPxPerMm = scale;
 		var markColor = this.markColorHex();
 		var showMarks = this.marksVisible();
@@ -1419,10 +1717,16 @@
 			var cardWpx = item.tw * scale;
 			var cardHpx = item.th * scale;
 
-			var pieceCanvas = this.renderPieceCanvas(p);
-			ctx.fillStyle = '#ffffff';
-			ctx.fillRect(contentX, contentY, cardWpx, cardHpx);
-			ctx.drawImage(pieceCanvas, contentX, contentY, cardWpx, cardHpx);
+			if (this.hasImage(p)) {
+				var pieceCanvas = this.renderPieceCanvas(p);
+				ctx.fillStyle = '#ffffff';
+				ctx.fillRect(contentX, contentY, cardWpx, cardHpx);
+				ctx.drawImage(pieceCanvas, contentX, contentY, cardWpx, cardHpx);
+			} else {
+				// Gray = empty pocket, which is not printed.
+				ctx.fillStyle = EMPTY_COLOR;
+				ctx.fillRect(contentX, contentY, cardWpx, cardHpx);
+			}
 
 			var cardX = contentX;
 			var cardY = contentY;
@@ -1437,25 +1741,15 @@
 				ctx.strokeRect(Math.round(cardX) + 0.5, Math.round(cardY) + 0.5, Math.round(cardWpx), Math.round(cardHpx));
 			}
 		}, this);
+		this.drawActiveOutline(ctx, scale);
 	};
 
 	/**
 	 * Render one piece canvas at print resolution. The piece is a mm rectangle
-	 * (from `pieces()`) which may span multiple pockets; the image is sampled
-	 * from the same full-extent placement so every piece stays aligned.
+	 * (from `pieces()`) which may span multiple pockets; images are drawn from
+	 * the same full-grid placement so every piece stays aligned.
 	 */
 	MichiApp.prototype.renderPieceCanvas = function (piece, drawMarks) {
-		var s = this.state;
-		var art = this.artSizeMm();
-
-		var pm = placementMm(art.w, art.h, this.image.width, this.image.height, s.zoom, s.offsetX, s.offsetY);
-		var place = {
-			dx: pm.dx * PX_PER_MM,
-			dy: pm.dy * PX_PER_MM,
-			dW: pm.dW * PX_PER_MM,
-			dH: pm.dH * PX_PER_MM
-		};
-
 		var pieceWpx = piece.wMm * PX_PER_MM;
 		var pieceHpx = piece.hMm * PX_PER_MM;
 
@@ -1469,18 +1763,7 @@
 		ctx.fillStyle = '#ffffff';
 		ctx.fillRect(0, 0, tileWpx, tileHpx);
 
-		// Top-left of this piece in art-area pixel coords.
-		var tileOriginX = piece.xMm * PX_PER_MM;
-		var tileOriginY = piece.yMm * PX_PER_MM;
-
-		// Draw the placed image into the piece's coordinate space.
-		ctx.drawImage(
-			this.image,
-			place.dx - tileOriginX,
-			place.dy - tileOriginY,
-			place.dW,
-			place.dH
-		);
+		this.drawImages(ctx, PX_PER_MM, piece.xMm, piece.yMm);
 
 		// Burn the cut line into the raster itself for print. A CSS-border
 		// hairline (0.2mm) renders in "Save as PDF" but most physical printer
@@ -1497,12 +1780,17 @@
 		return canvas;
 	};
 
-	/** Add the current image's tiles to the print output. */
+	/** Add the current page's tiles to the print output. */
 	MichiApp.prototype.appendPrintTiles = function () {
+		this.items.forEach(this.clampOffset, this); // card size may have changed since editing
+
 		// One printed tile per piece. Spanning pieces print as a single uncut
 		// strip; the seam-gap region inside them is printed but hides behind the
 		// pocket divider, keeping the art continuous across the windows.
 		this.pieces().forEach(function (piece) {
+			if (!this.hasImage(piece)) {
+				return; // empty pocket: nothing to cut out
+			}
 			// Cut line is baked into the canvas raster (see renderPieceCanvas)
 			// so it survives physical printer drivers that drop CSS hairlines.
 			var canvas = this.renderPieceCanvas(piece, true);
@@ -1522,22 +1810,12 @@
 	};
 
 	MichiApp.prototype.print = function () {
-		if (!this.image) {
-			return;
-		}
+		// Tiles from every page go into one continuous flow, so a new page starts
+		// right after the previous one and shares its sheet of paper if it fits.
 		this.printRoot.innerHTML = '';
-
-		// Tiles from every image go into one continuous flow, so a new image
-		// starts right after the previous one and shares its page if it fits.
-		var self = this;
-		var editing = this.item;
-		this.stashItem();
-		this.items.forEach(function (item) {
-			self.useItem(item);
-			self.clampOffset(); // shared card size may have changed since it was edited
-			self.appendPrintTiles();
-		});
-		this.useItem(editing);
+		this.pages.forEach(function (page) {
+			this.withPage(page, this.appendPrintTiles);
+		}, this);
 
 		var cleanup = function () {
 			window.removeEventListener('afterprint', cleanup);

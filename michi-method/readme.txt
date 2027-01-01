@@ -20,8 +20,9 @@ a binder pocket and the full picture reassembles across the slots.
 Features:
 
 * Set the grid with simple columns x rows steppers on the grid edges.
-* Print several images together: each keeps its own grid, zoom, and position,
-  and their tiles share pages to save paper.
+* Lay out several images side by side on one grid: choose which pockets each
+  one fills, and position and zoom them independently.
+* Work on multiple pages, each with its own grid, and print them all at once.
 * Card size in millimeters (defaults to a 63x88mm Pokemon card). Enter a
   slightly larger size to fill a sleeve or VaultX binder pocket more snugly.
 * Span pockets without cutting: merge any rectangular group of pockets into a
@@ -96,8 +97,10 @@ API. No upload happens.
 == Changelog ==
 
 = 1.3.0 =
-* Print multiple images at once. Each image has its own grid, zoom, position,
-  rotation, and merged pockets; tiles are packed onto shared pages.
+* Place multiple images on one grid. Choose which pockets each image fills,
+  then zoom, rotate, and position it independently. Empty pockets are skipped
+  when printing.
+* Add multiple pages, each with its own grid, and print them in one job.
 
 = 1.2.0 =
 * Theme the UI with CSS variables so the look can be customized from
